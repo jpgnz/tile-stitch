@@ -4,7 +4,6 @@
 #include <string.h>
 #include <stdint.h>
 #include <stdatomic.h>
-#include <stdbool.h>
 #include <math.h>
 #include <errno.h>
 #include <limits.h>
@@ -20,7 +19,6 @@
 #include <jpeglib.h>
 #include <png.h>
 #include <zlib-ng.h>
-#include <libdeflate.h>
 #include <zstd.h>
 #if __has_include(<geotiff/geotiffio.h>)
 #include <geotiff/geotiffio.h>
@@ -39,6 +37,8 @@
 #define MAX_TILE_BYTES (64ULL * 1024 * 1024)
 #define TIFF_TILE 256
 #define BAND_HEIGHT 256
+
+_Static_assert(BAND_HEIGHT == TIFF_TILE, "BAND_HEIGHT must match TIFF_TILE");
 
 enum outfileformat {
 	OUTFMT_PNG,
@@ -144,6 +144,28 @@ static unsigned int parse_ranged_option(const char *name, const char *value, uns
 	return parsed;
 }
 
+static double parse_double_arg(const char *name, const char *value) {
+	char *end;
+	errno = 0;
+	double v = strtod(value, &end);
+	if (errno != 0 || value[0] == '\0' || *end != '\0' || !isfinite(v)) {
+		fprintf(stderr, "Invalid %s: %s\n", name, value);
+		exit(EXIT_FAILURE);
+	}
+	return v;
+}
+
+static int parse_int_arg(const char *name, const char *value) {
+	char *end;
+	errno = 0;
+	long v = strtol(value, &end, 10);
+	if (errno != 0 || value[0] == '\0' || *end != '\0' || v < INT_MIN || v > INT_MAX) {
+		fprintf(stderr, "Invalid %s: %s\n", name, value);
+		exit(EXIT_FAILURE);
+	}
+	return (int) v;
+}
+
 static uint64_t clamp_world(double v, double n) {
 	if (!(v >= 0)) {
 		return 0;
@@ -180,20 +202,55 @@ static void projectlatlon(double lat, double lon, double *x, double *y) {
 	*y = *y * originshift / 180.0;
 }
 
+static uint64_t now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint64_t) ts.tv_sec * 1000ULL + (uint64_t) ts.tv_nsec / 1000000ULL;
+}
+
 static double now_seconds(void) {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return ts.tv_sec + ts.tv_nsec / 1e9;
 }
 
-static inline uint64_t xorshift64(uint64_t *state) {
-	uint64_t x = *state;
-	x ^= x << 13;
-	x ^= x >> 7;
-	x ^= x << 17;
-	*state = x;
-	return x;
-}
+/* Generic dynamically growing ring buffer */
+
+#define DEFINE_RING(name, elem_type)                                                        \
+	struct name {                                                                       \
+		elem_type *items;                                                           \
+		size_t cap;                                                                 \
+		size_t head;                                                                \
+		size_t count;                                                               \
+	};                                                                                  \
+	static void name##_init(struct name *r, size_t cap) {                               \
+		r->items = xmalloc((cap ? cap : 16) * sizeof(elem_type));                   \
+		r->cap = cap ? cap : 16;                                                    \
+		r->head = 0;                                                                \
+		r->count = 0;                                                               \
+	}                                                                                   \
+	static void name##_push(struct name *r, elem_type item) {                           \
+		if (r->count == r->cap) {                                                   \
+			size_t ncap = r->cap ? r->cap * 2 : 64;                             \
+			elem_type *ni = xmalloc(ncap * sizeof(elem_type));                  \
+			size_t first = r->cap - r->head;                                    \
+			if (first > r->count) first = r->count;                             \
+			if (first > 0) memcpy(ni, r->items + r->head, first * sizeof(elem_type)); \
+			if (r->count > first) memcpy(ni + first, r->items, (r->count - first) * sizeof(elem_type)); \
+			free(r->items);                                                     \
+			r->items = ni;                                                      \
+			r->cap = ncap;                                                      \
+			r->head = 0;                                                        \
+		}                                                                           \
+		r->items[(r->head + r->count) % r->cap] = item;                             \
+		r->count++;                                                                 \
+	}                                                                                   \
+	static elem_type name##_pop(struct name *r) {                                       \
+		elem_type item = r->items[r->head];                                         \
+		r->head = (r->head + 1) % r->cap;                                           \
+		r->count--;                                                                 \
+		return item;                                                                \
+	}
 
 /* Download buffers, recycled through a pool */
 
@@ -275,10 +332,7 @@ static size_t curl_receive(char *ptr, size_t size, size_t nmemb, void *v) {
 		return 0;
 	}
 	size_t n = size * nmemb;
-	if (n > MAX_TILE_BYTES || b->len > MAX_TILE_BYTES - n) {
-		return 0;
-	}
-	if (buffer_reserve(b, b->len + n) != 0) {
+	if (n > MAX_TILE_BYTES - b->len || buffer_reserve(b, b->len + n) != 0) {
 		return 0;
 	}
 	memcpy(b->buf + b->len, ptr, n);
@@ -303,7 +357,6 @@ struct segment {
 };
 
 struct url_template {
-	const char *source;
 	struct segment *segments;
 	int nsegments;
 	size_t maxlen;
@@ -319,7 +372,6 @@ static void template_add(struct url_template *t, enum token token, const char *t
 }
 
 static void template_parse(struct url_template *t, const char *url) {
-	t->source = url;
 	t->segments = xmalloc((strlen(url) + 1) * sizeof(struct segment));
 	t->nsegments = 0;
 	t->maxlen = 1;
@@ -368,7 +420,7 @@ static void template_parse(struct url_template *t, const char *url) {
 	}
 }
 
-static void template_expand(const struct url_template *t, int zoom, unsigned int tx, unsigned int ty, uint64_t *rng, char *out) {
+static void template_expand(const struct url_template *t, int zoom, unsigned int tx, unsigned int ty, char *out) {
 	for (int n = 0; n < t->nsegments; n++) {
 		const struct segment *s = &t->segments[n];
 		switch (s->token) {
@@ -386,7 +438,7 @@ static void template_expand(const struct url_template *t, int zoom, unsigned int
 			out += sprintf(out, "%u", ty);
 			break;
 		case TOKEN_S:
-			*out++ = (char) ('a' + (xorshift64(rng) % 3));
+			*out++ = (char) ('a' + (((uint64_t) tx + (uint64_t) ty) % 3));
 			break;
 		}
 	}
@@ -446,7 +498,6 @@ static int cache_load(const char *path, struct buffer *b) {
 }
 
 static void cache_store(const char *path, int worker_id, const unsigned char *data, size_t len) {
-	// Ensure parent sharded directory exists (fast path: fopen succeeds directly if dir exists)
 	size_t tmplen = strlen(path) + 48;
 	char *tmp = xmalloc(tmplen);
 	snprintf(tmp, tmplen, "%s.%ld.%d.tmp", path, (long) getpid(), worker_id);
@@ -501,12 +552,8 @@ struct band {
 	int rows;              // number of output rows in this band (<= BAND_HEIGHT)
 	atomic_int remaining;  // remaining (tx, ty, layer) tile completions overlapping this band
 	atomic_int has_alpha;  // 1 if any pixel in layer 0 was missing or had alpha < 255
-	atomic_int multi_layer_touched; // 1 if layer > 0 composited over a band that had alpha
+	atomic_int multi_layer_touched;
 };
-
-/* Forward declarations */
-struct pipeline;
-struct worker;
 
 /* Parallel PNG streaming encoder using zlib-ng */
 
@@ -520,12 +567,9 @@ struct png_chunk_result {
 struct png_writer {
 	FILE *fp;
 	const char *outfile;
-	int width;
-	int height;
 	int spp;
 	int level;
 	uint32_t running_adler;
-	int rows_written;
 	int started;
 };
 
@@ -561,12 +605,9 @@ static int png_write_raw_chunk(FILE *fp, const char type[4], const unsigned char
 static int png_writer_start(struct png_writer *pw, const char *outfile, int width, int height, int spp, int level) {
 	memset(pw, 0, sizeof(*pw));
 	pw->outfile = outfile;
-	pw->width = width;
-	pw->height = height;
 	pw->spp = spp;
 	pw->level = level;
 	pw->running_adler = 1;
-	pw->rows_written = 0;
 
 	if (outfile != NULL) {
 		pw->fp = fopen(outfile, "wb");
@@ -586,16 +627,15 @@ static int png_writer_start(struct png_writer *pw, const char *outfile, int widt
 	unsigned char ihdr[13];
 	put_be32(ihdr + 0, (uint32_t) width);
 	put_be32(ihdr + 4, (uint32_t) height);
-	ihdr[8] = 8;                           // bit depth
-	ihdr[9] = (spp == 3) ? 2 : 6;          // RGB or RGBA
-	ihdr[10] = 0;                          // deflate
-	ihdr[11] = 0;                          // adaptive filter
-	ihdr[12] = 0;                          // non-interlaced
+	ihdr[8] = 8;
+	ihdr[9] = (spp == 3) ? 2 : 6;
+	ihdr[10] = 0;
+	ihdr[11] = 0;
+	ihdr[12] = 0;
 	if (png_write_raw_chunk(pw->fp, "IHDR", ihdr, 13) != 0) {
 		return -1;
 	}
 
-	// Write 2-byte zlib header in its own small IDAT chunk
 	unsigned char zhdr[2] = {0x78, 0x01};
 	if (png_write_raw_chunk(pw->fp, "IDAT", zhdr, 2) != 0) {
 		return -1;
@@ -605,7 +645,6 @@ static int png_writer_start(struct png_writer *pw, const char *outfile, int widt
 	return 0;
 }
 
-// Filter a strip of rows from RGBA band buffer into PNG scanlines (filter byte + RGB/RGBA)
 static void png_filter_strip(const unsigned char *rgba, int width, int nrows, int spp, int use_sub, unsigned char *out) {
 	const size_t raw_row = (size_t) width * (size_t) spp;
 	const size_t filt_row = raw_row + 1;
@@ -627,45 +666,41 @@ static void png_filter_strip(const unsigned char *rgba, int width, int nrows, in
 					p[2] = src[2];
 				}
 			}
+		} else if (spp == 4) {
+			p[0] = src[0];
+			p[1] = src[1];
+			p[2] = src[2];
+			p[3] = src[3];
+			for (int x = 1; x < width; x++) {
+				const unsigned char *cur = src + (size_t) x * 4;
+				const unsigned char *prv = cur - 4;
+				unsigned char *d = p + (size_t) x * 4;
+				d[0] = (unsigned char) (cur[0] - prv[0]);
+				d[1] = (unsigned char) (cur[1] - prv[1]);
+				d[2] = (unsigned char) (cur[2] - prv[2]);
+				d[3] = (unsigned char) (cur[3] - prv[3]);
+			}
 		} else {
-			if (spp == 4) {
-				p[0] = src[0];
-				p[1] = src[1];
-				p[2] = src[2];
-				p[3] = src[3];
-				for (int x = 1; x < width; x++) {
-					const unsigned char *cur = src + (size_t) x * 4;
-					const unsigned char *prv = cur - 4;
-					unsigned char *d = p + (size_t) x * 4;
-					d[0] = (unsigned char) (cur[0] - prv[0]);
-					d[1] = (unsigned char) (cur[1] - prv[1]);
-					d[2] = (unsigned char) (cur[2] - prv[2]);
-					d[3] = (unsigned char) (cur[3] - prv[3]);
-				}
-			} else {
-				p[0] = src[0];
-				p[1] = src[1];
-				p[2] = src[2];
-				for (int x = 1; x < width; x++) {
-					const unsigned char *cur = src + (size_t) x * 4;
-					const unsigned char *prv = cur - 4;
-					unsigned char *d = p + (size_t) x * 3;
-					d[0] = (unsigned char) (cur[0] - prv[0]);
-					d[1] = (unsigned char) (cur[1] - prv[1]);
-					d[2] = (unsigned char) (cur[2] - prv[2]);
-				}
+			p[0] = src[0];
+			p[1] = src[1];
+			p[2] = src[2];
+			for (int x = 1; x < width; x++) {
+				const unsigned char *cur = src + (size_t) x * 4;
+				const unsigned char *prv = cur - 4;
+				unsigned char *d = p + (size_t) x * 3;
+				d[0] = (unsigned char) (cur[0] - prv[0]);
+				d[1] = (unsigned char) (cur[1] - prv[1]);
+				d[2] = (unsigned char) (cur[2] - prv[2]);
 			}
 		}
 	}
 }
 
-// Compress filtered PNG scanlines into a complete pre-framed IDAT chunk (raw deflate + Z_SYNC_FLUSH)
-static void png_compress_strip(const unsigned char *filtered, size_t flen, int level, struct png_chunk_result *res) {
+static void png_compress_strip(zng_stream *strm, int *strm_inited, const unsigned char *filtered, size_t flen, int level, struct png_chunk_result *res) {
 	res->uncomp_len = flen;
 	res->adler = zng_adler32_z(1, filtered, flen);
 
 	if (level == 0) {
-		// Uncompressed RFC 1951 non-final stored blocks (max 65535 bytes each)
 		size_t nblocks = (flen + 65534) / 65535;
 		if (nblocks == 0) nblocks = 1;
 		size_t payload_len = flen + nblocks * 5;
@@ -680,7 +715,7 @@ static void png_compress_strip(const unsigned char *filtered, size_t flen, int l
 			if (chunk > 65535) chunk = 65535;
 			uint16_t len16 = (uint16_t) chunk;
 			uint16_t nlen16 = (uint16_t) ~len16;
-			*dst++ = 0x00; // BFINAL=0, BTYPE=00 (stored)
+			*dst++ = 0x00;
 			*dst++ = (unsigned char) (len16 & 0xFF);
 			*dst++ = (unsigned char) (len16 >> 8);
 			*dst++ = (unsigned char) (nlen16 & 0xFF);
@@ -696,22 +731,26 @@ static void png_compress_strip(const unsigned char *filtered, size_t flen, int l
 		return;
 	}
 
-	zng_stream strm;
-	memset(&strm, 0, sizeof(strm));
-	if (zng_deflateInit2(&strm, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
-		fprintf(stderr, "zlib-ng deflateInit2 failed\n");
-		exit(EXIT_FAILURE);
+	if (!*strm_inited) {
+		memset(strm, 0, sizeof(*strm));
+		if (zng_deflateInit2(strm, level, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+			fprintf(stderr, "zlib-ng deflateInit2 failed\n");
+			exit(EXIT_FAILURE);
+		}
+		*strm_inited = 1;
+	} else {
+		zng_deflateReset(strm);
 	}
 
-	size_t cap = flen + (flen >> 3) + 1024;
+	// Strips are bounded to <= 256 MiB by the caller so flen fits comfortably in uint32_t
+	size_t cap = (flen >> 1) + 4096;
 	unsigned char *frame = xmalloc(cap + 12);
 	memcpy(frame + 4, "IDAT", 4);
 
-	strm.next_in = (unsigned char *) filtered;
-	strm.avail_in = (uint32_t) flen;
+	strm->next_in = (unsigned char *) filtered;
+	strm->avail_in = (uint32_t) flen;
 	size_t out_pos = 0;
 
-	// Handle inputs > 4 GiB safely in chunks if ever needed (strips are a few MB)
 	while (1) {
 		if (out_pos == cap) {
 			cap *= 2;
@@ -722,21 +761,19 @@ static void png_compress_strip(const unsigned char *filtered, size_t flen, int l
 			}
 			frame = nframe;
 		}
-		strm.next_out = frame + 8 + out_pos;
+		strm->next_out = frame + 8 + out_pos;
 		size_t avail = cap - out_pos;
-		strm.avail_out = avail > UINT32_MAX ? UINT32_MAX : (uint32_t) avail;
-		int rc = zng_deflate(&strm, Z_SYNC_FLUSH);
+		strm->avail_out = avail > UINT32_MAX ? UINT32_MAX : (uint32_t) avail;
+		int rc = zng_deflate(strm, Z_SYNC_FLUSH);
 		if (rc != Z_OK && rc != Z_BUF_ERROR) {
 			fprintf(stderr, "zlib-ng deflate failed: %d\n", rc);
 			exit(EXIT_FAILURE);
 		}
-		out_pos = (size_t) (strm.next_out - (frame + 8));
-		if (strm.avail_in == 0 && strm.avail_out > 0) {
+		out_pos = (size_t) (strm->next_out - (frame + 8));
+		if (strm->avail_in == 0 && strm->avail_out > 0) {
 			break;
 		}
 	}
-
-	zng_deflateEnd(&strm);
 
 	put_be32(frame, (uint32_t) out_pos);
 	uint32_t crc = zng_crc32_z(0, frame + 4, out_pos + 4);
@@ -745,8 +782,7 @@ static void png_compress_strip(const unsigned char *filtered, size_t flen, int l
 	res->frame_len = out_pos + 12;
 }
 
-static int png_writer_finish(struct png_writer *pw, int patch_height) {
-	// Final empty DEFLATE block (BFINAL=1, stored len=0) + 4-byte BE Adler-32
+static int png_writer_finish(struct png_writer *pw) {
 	unsigned char tail[9];
 	tail[0] = 0x01;
 	tail[1] = 0x00;
@@ -762,27 +798,6 @@ static int png_writer_finish(struct png_writer *pw, int patch_height) {
 		return -1;
 	}
 
-	if (patch_height > 0 && pw->outfile != NULL) {
-		// Patch IHDR height & CRC so partial RGB file is a valid PNG for RGBA upgrade
-		unsigned char ihdr[17];
-		memcpy(ihdr, "IHDR", 4);
-		put_be32(ihdr + 4, (uint32_t) pw->width);
-		put_be32(ihdr + 8, (uint32_t) patch_height);
-		ihdr[12] = 8;
-		ihdr[13] = (pw->spp == 3) ? 2 : 6;
-		ihdr[14] = 0;
-		ihdr[15] = 0;
-		ihdr[16] = 0;
-		uint32_t crc = zng_crc32_z(0, ihdr, 17);
-		unsigned char patch[13];
-		put_be32(patch, (uint32_t) patch_height);
-		memcpy(patch + 4, ihdr + 12, 5);
-		put_be32(patch + 9, crc);
-		if (fseek(pw->fp, 20, SEEK_SET) != 0 || fwrite(patch, 1, 13, pw->fp) != 13) {
-			return -1;
-		}
-	}
-
 	if (pw->outfile != NULL) {
 		if (fclose(pw->fp) != 0) {
 			perror(pw->outfile);
@@ -790,16 +805,17 @@ static int png_writer_finish(struct png_writer *pw, int patch_height) {
 			return -1;
 		}
 		pw->fp = NULL;
-	} else {
-		fflush(pw->fp);
+	} else if (fflush(pw->fp) != 0) {
+		perror("stdout");
+		return -1;
 	}
 	return 0;
 }
 
-/* Fast hash-table TIFF 6.0 LZW encoder (MSB-first, early change) */
+/* Fast hash-table TIFF 6.0 LZW encoder (MSB-first, early change, libtiff LZWPostEncode-compatible) */
 
 struct lzw_state {
-	uint32_t keys[8192];   // (gen << 20) | (prefix << 8) | byte
+	uint32_t keys[8192];
 	uint16_t codes[8192];
 	uint32_t gen;
 };
@@ -829,10 +845,10 @@ static size_t tiff_lzw_compress(struct lzw_state *st, const unsigned char *src, 
 	int bits = 9;
 	unsigned int next_code = 258;
 	LZW_RESET_TABLE();
-	LZW_EMIT(256, 9); // CLEAR
+	LZW_EMIT(256, 9);
 
 	if (len == 0) {
-		LZW_EMIT(257, 9); // EOI
+		LZW_EMIT(257, 9);
 		if (nbits > 0) {
 			out[opos++] = (unsigned char) (bitbuf << (8 - nbits));
 		}
@@ -886,7 +902,21 @@ static size_t tiff_lzw_compress(struct lzw_state *st, const unsigned char *src, 
 	}
 
 	LZW_EMIT(prefix, bits);
-	LZW_EMIT(257, bits); // EOI
+
+	// Match libtiff LZWPostEncode: account for the decoder's pending entry before EOI
+	next_code++;
+	if (next_code == 512) {
+		bits = 10;
+	} else if (next_code == 1024) {
+		bits = 11;
+	} else if (next_code == 2048) {
+		bits = 12;
+	} else if (next_code == 4094) {
+		LZW_EMIT(256, 12);
+		bits = 9;
+	}
+
+	LZW_EMIT(257, bits);
 	if (nbits > 0) {
 		out[opos++] = (unsigned char) (bitbuf << (8 - nbits));
 	}
@@ -907,31 +937,26 @@ struct tiff_tile_result {
 struct tiff_writer {
 	TIFF *tif;
 	GTIF *gtif;
-	const char *outfile;
-	int width;
-	int height;
 	int spp;
 	int compression;
 	int level;
-	double px, py, minx, maxy;
 	int started;
-	int bands_written;
 };
 
 static int tiff_writer_start(struct tiff_writer *tw, const char *outfile, int width, int height, int spp, int compression, int level, double px, double py, double minx, double maxy) {
 	memset(tw, 0, sizeof(*tw));
-	tw->outfile = outfile;
-	tw->width = width;
-	tw->height = height;
 	tw->spp = spp;
 	tw->compression = compression;
 	tw->level = level;
-	tw->px = px;
-	tw->py = py;
-	tw->minx = minx;
-	tw->maxy = maxy;
 
-	int bigtiff = (uint64_t) width * (uint64_t) height * (uint64_t) spp >= 4000000000ULL;
+	// Conservative BigTIFF threshold accounting for tile padding, codec expansion, and metadata
+	uint64_t ntx_tiff = ((uint64_t) width + TIFF_TILE - 1) / TIFF_TILE;
+	uint64_t nty_tiff = ((uint64_t) height + TIFF_TILE - 1) / TIFF_TILE;
+	uint64_t total_tiles = ntx_tiff * nty_tiff;
+	uint64_t tile_bytes = (uint64_t) TIFF_TILE * TIFF_TILE * (uint64_t) spp;
+	int bigtiff = (total_tiles > (uint64_t) UINT32_MAX / (tile_bytes * 2)) ||
+	              (total_tiles * tile_bytes * 3 / 2 + total_tiles * 16 + 65536 >= (uint64_t) UINT32_MAX);
+
 	tw->tif = XTIFFOpen(outfile, bigtiff ? "w8" : "w");
 	if (!tw->tif) {
 		fprintf(stderr, "TIF failure (open %s)\n", outfile);
@@ -960,19 +985,15 @@ static int tiff_writer_start(struct tiff_writer *tw, const char *outfile, int wi
 	TIFFSetField(tw->tif, TIFFTAG_TILELENGTH, (uint32_t) TIFF_TILE);
 	if (!TIFFSetField(tw->tif, TIFFTAG_COMPRESSION, compression)) {
 		fprintf(stderr, "TIFF compression not supported\n");
+		GTIFFree(tw->gtif);
+		XTIFFClose(tw->tif);
+		tw->gtif = NULL;
+		tw->tif = NULL;
 		return -1;
 	}
 	if (compression != COMPRESSION_NONE) {
 		TIFFSetField(tw->tif, TIFFTAG_PREDICTOR, 2);
 	}
-	if (level >= 0 && compression == COMPRESSION_ADOBE_DEFLATE) {
-		TIFFSetField(tw->tif, TIFFTAG_ZIPQUALITY, level);
-	}
-#ifdef COMPRESSION_ZSTD
-	if (level >= 0 && compression == COMPRESSION_ZSTD) {
-		TIFFSetField(tw->tif, TIFFTAG_ZSTD_LEVEL, level);
-	}
-#endif
 	if (spp == 4) {
 		uint16_t extra = EXTRASAMPLE_UNASSALPHA;
 		TIFFSetField(tw->tif, TIFFTAG_EXTRASAMPLES, 1, &extra);
@@ -1005,7 +1026,7 @@ static void tiff_writer_close(struct tiff_writer *tw) {
 static void tiff_compress_tile(
 	const unsigned char *band_rgba, int width, int band_rows, int tx_px, int spp,
 	int compression, int level,
-	struct libdeflate_compressor *deflate_comp, ZSTD_CCtx *zstd_ctx, struct lzw_state *lzw,
+	zng_stream *zstrm, int *zstrm_inited, ZSTD_CCtx **zstd_ctx, struct lzw_state *lzw,
 	unsigned char *raw_tb, struct tiff_tile_result *res)
 {
 	const size_t tilebytes = (size_t) TIFF_TILE * TIFF_TILE * (size_t) spp;
@@ -1013,13 +1034,14 @@ static void tiff_compress_tile(
 	const int cols = width - tx_px < TIFF_TILE ? width - tx_px : TIFF_TILE;
 	const int nrows = band_rows < TIFF_TILE ? band_rows : TIFF_TILE;
 
+	unsigned char *dst_buf = (compression == COMPRESSION_NONE) ? xmalloc(tilebytes) : raw_tb;
 	if (cols < TIFF_TILE || nrows < TIFF_TILE) {
-		memset(raw_tb, 0, tilebytes);
+		memset(dst_buf, 0, tilebytes);
 	}
 
 	for (int r = 0; r < nrows; r++) {
 		const unsigned char *src = band_rgba + ((size_t) r * (size_t) width + (size_t) tx_px) * 4;
-		unsigned char *dst = raw_tb + (size_t) r * rowbytes;
+		unsigned char *dst = dst_buf + (size_t) r * rowbytes;
 		if (spp == 4) {
 			memcpy(dst, src, (size_t) cols * 4);
 		} else {
@@ -1032,8 +1054,7 @@ static void tiff_compress_tile(
 	}
 
 	if (compression == COMPRESSION_NONE) {
-		res->comp = xmalloc(tilebytes);
-		memcpy(res->comp, raw_tb, tilebytes);
+		res->comp = dst_buf;
 		res->comp_len = tilebytes;
 		return;
 	}
@@ -1047,21 +1068,43 @@ static void tiff_compress_tile(
 	}
 
 	if (compression == COMPRESSION_ADOBE_DEFLATE) {
-		size_t bound = libdeflate_zlib_compress_bound(deflate_comp, tilebytes);
+		int dlvl = level >= 1 ? level : 6;
+		if (!*zstrm_inited) {
+			memset(zstrm, 0, sizeof(*zstrm));
+			if (zng_deflateInit2(zstrm, dlvl, Z_DEFLATED, 15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+				fprintf(stderr, "zlib-ng deflateInit2 failed\n");
+				exit(EXIT_FAILURE);
+			}
+			*zstrm_inited = 1;
+		} else {
+			zng_deflateReset(zstrm);
+		}
+		size_t bound = tilebytes + (tilebytes >> 3) + 1024;
 		res->comp = xmalloc(bound);
-		res->comp_len = libdeflate_zlib_compress(deflate_comp, raw_tb, tilebytes, res->comp, bound);
+		zstrm->next_in = raw_tb;
+		zstrm->avail_in = (uint32_t) tilebytes;
+		zstrm->next_out = res->comp;
+		zstrm->avail_out = (uint32_t) bound;
+		int rc = zng_deflate(zstrm, Z_FINISH);
+		if (rc != Z_STREAM_END) {
+			fprintf(stderr, "zlib-ng TIFF deflate failed: %d\n", rc);
+			exit(EXIT_FAILURE);
+		}
+		res->comp_len = (size_t) (zstrm->next_out - res->comp);
 	} else if (compression == COMPRESSION_ZSTD) {
 		int zlvl = level >= 1 ? level : 9;
+		if (*zstd_ctx == NULL) {
+			*zstd_ctx = ZSTD_createCCtx();
+		}
 		size_t bound = ZSTD_compressBound(tilebytes);
 		res->comp = xmalloc(bound);
-		size_t rc = ZSTD_compressCCtx(zstd_ctx, res->comp, bound, raw_tb, tilebytes, zlvl);
+		size_t rc = ZSTD_compressCCtx(*zstd_ctx, res->comp, bound, raw_tb, tilebytes, zlvl);
 		if (ZSTD_isError(rc)) {
 			fprintf(stderr, "ZSTD compress error: %s\n", ZSTD_getErrorName(rc));
 			exit(EXIT_FAILURE);
 		}
 		res->comp_len = rc;
 	} else {
-		// COMPRESSION_LZW
 		size_t bound = tilebytes * 2 + 1024;
 		res->comp = xmalloc(bound);
 		res->comp_len = tiff_lzw_compress(lzw, raw_tb, tilebytes, res->comp);
@@ -1093,14 +1136,12 @@ struct encode_job {
 
 struct task {
 	enum task_kind kind;
-	// For TASK_CACHE_CHECK / TASK_DECODE:
 	struct buffer *data;
 	unsigned int tx;
 	unsigned int ty;
 	int layer;
 	char *url;
-	char *cache_path; // non-NULL if should write to cache (TASK_DECODE) or read from cache (TASK_CACHE_CHECK)
-	// For TASK_ENCODE_*:
+	char *cache_path;
 	struct encode_job *enc;
 	int part_idx;
 	int row_start;
@@ -1109,51 +1150,13 @@ struct task {
 	uint32_t tile_id;
 };
 
-struct task_ring {
-	struct task *items;
-	size_t cap;
-	size_t head;
-	size_t count;
-};
-
-static void ring_init(struct task_ring *r, size_t cap) {
-	r->items = xmalloc(cap * sizeof(struct task));
-	r->cap = cap;
-	r->head = 0;
-	r->count = 0;
-}
-
-static void ring_push(struct task_ring *r, struct task t) {
-	if (r->count == r->cap) {
-		size_t new_cap = r->cap * 2;
-		struct task *ni = xmalloc(new_cap * sizeof(struct task));
-		size_t first = r->cap - r->head;
-		if (first > r->count) first = r->count;
-		memcpy(ni, r->items + r->head, first * sizeof(struct task));
-		if (r->count > first) {
-			memcpy(ni + first, r->items, (r->count - first) * sizeof(struct task));
-		}
-		free(r->items);
-		r->items = ni;
-		r->cap = new_cap;
-		r->head = 0;
-	}
-	r->items[(r->head + r->count) % r->cap] = t;
-	r->count++;
-}
-
-static struct task ring_pop(struct task_ring *r) {
-	struct task t = r->items[r->head];
-	r->head = (r->head + 1) % r->cap;
-	r->count--;
-	return t;
-}
+DEFINE_RING(task_ring, struct task)
 
 struct work_queue {
 	pthread_mutex_t lock;
 	pthread_cond_t not_empty;
-	struct task_ring hi; // encode tasks (preempt decode)
-	struct task_ring lo; // cache/decode tasks
+	struct task_ring hi;
+	struct task_ring lo;
 	int shutdown;
 	atomic_int pending_lo;
 };
@@ -1161,8 +1164,8 @@ struct work_queue {
 static void wq_init(struct work_queue *q, size_t cap) {
 	pthread_mutex_init(&q->lock, NULL);
 	pthread_cond_init(&q->not_empty, NULL);
-	ring_init(&q->hi, 64);
-	ring_init(&q->lo, cap < 64 ? 64 : cap);
+	task_ring_init(&q->hi, 64);
+	task_ring_init(&q->lo, cap < 64 ? 64 : cap);
 	q->shutdown = 0;
 	atomic_init(&q->pending_lo, 0);
 }
@@ -1176,7 +1179,7 @@ static void wq_destroy(struct work_queue *q) {
 
 static void wq_push_lo(struct work_queue *q, struct task t) {
 	pthread_mutex_lock(&q->lock);
-	ring_push(&q->lo, t);
+	task_ring_push(&q->lo, t);
 	atomic_fetch_add_explicit(&q->pending_lo, 1, memory_order_relaxed);
 	pthread_cond_signal(&q->not_empty);
 	pthread_mutex_unlock(&q->lock);
@@ -1185,7 +1188,7 @@ static void wq_push_lo(struct work_queue *q, struct task t) {
 static void wq_push_hi_batch(struct work_queue *q, const struct task *tasks, int n) {
 	pthread_mutex_lock(&q->lock);
 	for (int i = 0; i < n; i++) {
-		ring_push(&q->hi, tasks[i]);
+		task_ring_push(&q->hi, tasks[i]);
 	}
 	pthread_cond_broadcast(&q->not_empty);
 	pthread_mutex_unlock(&q->lock);
@@ -1197,12 +1200,12 @@ static int wq_pop(struct work_queue *q, struct task *out) {
 		pthread_cond_wait(&q->not_empty, &q->lock);
 	}
 	if (q->hi.count > 0) {
-		*out = ring_pop(&q->hi);
+		*out = task_ring_pop(&q->hi);
 		pthread_mutex_unlock(&q->lock);
 		return 1;
 	}
 	if (q->lo.count > 0) {
-		*out = ring_pop(&q->lo);
+		*out = task_ring_pop(&q->lo);
 		pthread_mutex_unlock(&q->lock);
 		return 1;
 	}
@@ -1223,48 +1226,28 @@ struct fetch_req {
 	unsigned int tx;
 	unsigned int ty;
 	int layer;
-	int skip_cache;
 };
+
+DEFINE_RING(fetch_ring, struct fetch_req)
 
 struct fetch_req_queue {
 	pthread_mutex_t lock;
-	struct fetch_req *items;
-	size_t cap;
-	size_t head;
-	size_t count;
+	struct fetch_ring ring;
 };
 
 static void frq_init(struct fetch_req_queue *q, size_t cap) {
 	pthread_mutex_init(&q->lock, NULL);
-	q->items = xmalloc(cap * sizeof(struct fetch_req));
-	q->cap = cap;
-	q->head = 0;
-	q->count = 0;
+	fetch_ring_init(&q->ring, cap);
 }
 
 static void frq_destroy(struct fetch_req_queue *q) {
-	free(q->items);
+	free(q->ring.items);
 	pthread_mutex_destroy(&q->lock);
 }
 
 static void frq_push(struct fetch_req_queue *q, struct fetch_req r, CURLM *multi) {
 	pthread_mutex_lock(&q->lock);
-	if (q->count == q->cap) {
-		size_t ncap = q->cap * 2;
-		struct fetch_req *ni = xmalloc(ncap * sizeof(struct fetch_req));
-		size_t first = q->cap - q->head;
-		if (first > q->count) first = q->count;
-		memcpy(ni, q->items + q->head, first * sizeof(struct fetch_req));
-		if (q->count > first) {
-			memcpy(ni + first, q->items, (q->count - first) * sizeof(struct fetch_req));
-		}
-		free(q->items);
-		q->items = ni;
-		q->cap = ncap;
-		q->head = 0;
-	}
-	q->items[(q->head + q->count) % q->cap] = r;
-	q->count++;
+	fetch_ring_push(&q->ring, r);
 	pthread_mutex_unlock(&q->lock);
 	if (multi != NULL) {
 		curl_multi_wakeup(multi);
@@ -1273,13 +1256,11 @@ static void frq_push(struct fetch_req_queue *q, struct fetch_req r, CURLM *multi
 
 static int frq_pop(struct fetch_req_queue *q, struct fetch_req *out) {
 	pthread_mutex_lock(&q->lock);
-	if (q->count == 0) {
+	if (q->ring.count == 0) {
 		pthread_mutex_unlock(&q->lock);
 		return 0;
 	}
-	*out = q->items[q->head];
-	q->head = (q->head + 1) % q->cap;
-	q->count--;
+	*out = fetch_ring_pop(&q->ring);
 	pthread_mutex_unlock(&q->lock);
 	return 1;
 }
@@ -1307,32 +1288,33 @@ struct pipeline {
 	int compress_level;
 	int tiff_compression;
 	int channel_mode;
+	int track_opacity;
 	double px, py, minx, maxy;
 
 	int threads;
+	int max_pending_lo;
 	int nbands;
 	int window_size;
-	struct band *bands; // ring of window_size bands
+	int *expected_tiles;
+	struct band *bands;
 	pthread_mutex_t band_lock;
 	pthread_cond_t band_ready_cond;
-	int next_write_band;   // oldest band not yet written
-	int window_tail_band;  // next band index to be initialized when slot frees (== next_write_band + window_size)
+	int next_write_band;
+	int window_tail_band;
 
 	struct work_queue wq;
 	struct fetch_req_queue frq;
 	CURLM *multi;
 
-	// Progress & error state
 	atomic_llong done_tiles;
 	long long total_tiles;
-	double last_progress_time;
+	atomic_ullong last_log_ms;
 	pthread_mutex_t log_lock;
 
 	atomic_int fatal_error;
 	char fatal_msg[512];
 	pthread_mutex_t err_lock;
 
-	// Output writers (owned by writer thread)
 	struct png_writer pngw;
 	struct tiff_writer tiffw;
 	int final_spp;
@@ -1354,30 +1336,31 @@ static void pipeline_set_error(struct pipeline *p, const char *msg) {
 	}
 }
 
-static void pipeline_report_progress(struct pipeline *p, const char *url, const char *note) {
+static void pipeline_report_progress(struct pipeline *p, const struct url_template *tpl, unsigned int tx, unsigned int ty, const char *existing_url, const char *note) {
 	long long done = atomic_fetch_add(&p->done_tiles, 1) + 1;
-	double now = now_seconds();
 	int is_last = (done >= p->total_tiles);
+	uint64_t now = now_ms();
+	if (!is_last) {
+		uint64_t prev = atomic_load_explicit(&p->last_log_ms, memory_order_relaxed);
+		if (prev != 0 && now - prev < 100) {
+			return;
+		}
+	}
 
 	pthread_mutex_lock(&p->log_lock);
-	if (is_last || now - p->last_progress_time >= 0.1) {
-		p->last_progress_time = now;
-		fprintf(stderr, "%0.2f%%: %s%s\n", 100.0 * (double) done / (double) p->total_tiles, url, note);
+	uint64_t prev = atomic_load_explicit(&p->last_log_ms, memory_order_relaxed);
+	if (is_last || prev == 0 || now - prev >= 100) {
+		atomic_store_explicit(&p->last_log_ms, now ? now : 1, memory_order_relaxed);
+		if (existing_url != NULL) {
+			fprintf(stderr, "%0.2f%%: %s%s\n", 100.0 * (double) done / (double) p->total_tiles, existing_url, note);
+		} else {
+			char *url = xmalloc(p->maxurl);
+			template_expand(tpl, p->zoom, tx, ty, url);
+			fprintf(stderr, "%0.2f%%: %s%s\n", 100.0 * (double) done / (double) p->total_tiles, url, note);
+			free(url);
+		}
 	}
 	pthread_mutex_unlock(&p->log_lock);
-}
-
-static int band_overlapping_tile_count(const struct pipeline *p, int band_idx) {
-	int y_start = band_idx * BAND_HEIGHT;
-	int y_end = y_start + BAND_HEIGHT;
-	if (y_end > p->height) y_end = p->height;
-	int ty_first_off = (y_start + p->ya) / p->tilesize;
-	int ty_last_off = (y_end - 1 + p->ya) / p->tilesize;
-	if (ty_first_off < 0) ty_first_off = 0;
-	if ((unsigned int) ty_last_off >= p->nty) ty_last_off = (int) p->nty - 1;
-	int nrows_tiles = ty_last_off - ty_first_off + 1;
-	if (nrows_tiles < 0) nrows_tiles = 0;
-	return (int) p->ntx * nrows_tiles * p->nurls;
 }
 
 static void band_prepare(struct pipeline *p, struct band *b, int band_idx) {
@@ -1386,10 +1369,10 @@ static void band_prepare(struct pipeline *p, struct band *b, int band_idx) {
 	int rows = p->height - b->y_start;
 	if (rows > BAND_HEIGHT) rows = BAND_HEIGHT;
 	b->rows = rows;
-	atomic_store(&b->remaining, band_overlapping_tile_count(p, band_idx));
-	atomic_store(&b->has_alpha, 0);
-	atomic_store(&b->multi_layer_touched, 0);
 	memset(b->buf, 0, (size_t) p->width * (size_t) rows * 4);
+	atomic_store_explicit(&b->has_alpha, 0, memory_order_relaxed);
+	atomic_store_explicit(&b->multi_layer_touched, 0, memory_order_relaxed);
+	atomic_store_explicit(&b->remaining, p->expected_tiles[band_idx], memory_order_release);
 }
 
 static void tile_band_range(const struct pipeline *p, unsigned int ty, int *b_first, int *b_last) {
@@ -1412,6 +1395,7 @@ static void composite_into_bands(struct pipeline *p, const unsigned char *tile, 
 	const int ts = p->tilesize;
 	const int width = p->width;
 	const int height = p->height;
+	const int track_opacity = p->track_opacity;
 
 	const int x0 = xoff < 0 ? -xoff : 0;
 	const int x1 = width - xoff < ts ? width - xoff : ts;
@@ -1436,14 +1420,17 @@ static void composite_into_bands(struct pipeline *p, const unsigned char *tile, 
 		const int seg_y0 = out_y0 > by_start ? out_y0 : by_start;
 		const int seg_y1 = out_y1 < by_end ? out_y1 : by_end;
 
-		if (layer == 0) {
+		if (layer == 0 || !tile_has_alpha) {
 			int found_alpha = 0;
+			if (layer > 0 && track_opacity && atomic_load_explicit(&band->has_alpha, memory_order_relaxed)) {
+				atomic_store_explicit(&band->multi_layer_touched, 1, memory_order_relaxed);
+			}
 			for (int oy = seg_y0; oy < seg_y1; oy++) {
 				const int sy = oy - yoff;
 				const unsigned char *s = tile + ((size_t) sy * (size_t) ts + (size_t) x0) * 4;
 				unsigned char *d = dst_base + ((size_t) (oy - by_start) * (size_t) width + (size_t) (x0 + xoff)) * 4;
 				memcpy(d, s, copy_bytes);
-				if (tile_has_alpha && !found_alpha) {
+				if (layer == 0 && track_opacity && tile_has_alpha && !found_alpha) {
 					const int n = x1 - x0;
 					for (int i = 0; i < n; i++) {
 						if (s[i * 4 + 3] != 255) {
@@ -1457,7 +1444,7 @@ static void composite_into_bands(struct pipeline *p, const unsigned char *tile, 
 				atomic_store_explicit(&band->has_alpha, 1, memory_order_relaxed);
 			}
 		} else {
-			if (atomic_load_explicit(&band->has_alpha, memory_order_relaxed)) {
+			if (track_opacity && atomic_load_explicit(&band->has_alpha, memory_order_relaxed)) {
 				atomic_store_explicit(&band->multi_layer_touched, 1, memory_order_relaxed);
 			}
 			for (int oy = seg_y0; oy < seg_y1; oy++) {
@@ -1480,7 +1467,6 @@ static void composite_into_bands(struct pipeline *p, const unsigned char *tile, 
 						continue;
 					}
 					if (ae == 255) {
-						// Fast division-free path for opaque destination (common basemap case)
 						const unsigned int inv = 255 - an;
 						d[0] = (unsigned char) div255(s[0] * an + d[0] * inv);
 						d[1] = (unsigned char) div255(s[1] * an + d[1] * inv);
@@ -1488,7 +1474,6 @@ static void composite_into_bands(struct pipeline *p, const unsigned char *tile, 
 						d[3] = 255;
 						continue;
 					}
-					// General straight-alpha "over" with bit-exact reciprocal LUT (no division)
 					const unsigned int we = div255(ae * (255 - an));
 					const unsigned int ao = an + we;
 					const uint64_t r = alpha_recip[ao];
@@ -1503,7 +1488,7 @@ static void composite_into_bands(struct pipeline *p, const unsigned char *tile, 
 	}
 }
 
-/* Worker state & Tile decoders (with safe error handling and zero-copy direct decode) */
+/* Worker state & Tile decoders (lazy per-worker scratch allocation) */
 
 struct worker {
 	pthread_t thread;
@@ -1514,10 +1499,26 @@ struct worker {
 	unsigned char *tiff_raw_tb;
 	unsigned char *png_filt_buf;
 	size_t png_filt_cap;
-	struct libdeflate_compressor *deflate_comp;
+	zng_stream png_strm;
+	int png_strm_inited;
+	zng_stream tiff_strm;
+	int tiff_strm_inited;
 	ZSTD_CCtx *zstd_ctx;
 	struct lzw_state lzw;
+	char *cache_path_tmp;
+	char *url_tmp;
 };
+
+static void worker_ensure_decode_bufs(struct worker *w) {
+	if (w->tile == NULL) {
+		int ts = w->p->tilesize;
+		w->tile = xmalloc((size_t) ts * (size_t) ts * 4);
+		w->rows = xmalloc((size_t) ts * sizeof(JSAMPROW));
+		for (int r = 0; r < ts; r++) {
+			w->rows[r] = w->tile + (size_t) r * (size_t) ts * 4;
+		}
+	}
+}
 
 struct my_jpeg_err {
 	struct jpeg_error_mgr pub;
@@ -1531,12 +1532,10 @@ static void my_jpeg_error_exit(j_common_ptr cinfo) {
 	longjmp(myerr->setjmp_buf, 1);
 }
 
-// Returns 0 on success, -1 on error. Sets *direct_written=1 if decoded straight into band buffer.
-static int decode_jpeg(struct worker *w, const unsigned char *data, size_t len, unsigned char *direct_dst, size_t direct_stride, int *direct_written, const char *url) {
+static int decode_jpeg(struct worker *w, const unsigned char *data, size_t len, const char *url) {
 	int ts = w->p->tilesize;
 	struct jpeg_decompress_struct cinfo;
 	struct my_jpeg_err jerr;
-	*direct_written = 0;
 
 	cinfo.err = jpeg_std_error(&jerr.pub);
 	jerr.pub.error_exit = my_jpeg_error_exit;
@@ -1561,31 +1560,16 @@ static int decode_jpeg(struct worker *w, const unsigned char *data, size_t len, 
 	}
 
 	int cmyk = cinfo.jpeg_color_space == JCS_CMYK || cinfo.jpeg_color_space == JCS_YCCK;
-	int use_direct = 0;
 	if (cmyk) {
 		cinfo.out_color_space = JCS_CMYK;
 	} else {
 #ifdef JCS_EXTENSIONS
 		cinfo.out_color_space = JCS_EXT_RGBA;
-		if (direct_dst != NULL) {
-			use_direct = 1;
-		}
 #else
 		cinfo.out_color_space = cinfo.jpeg_color_space == JCS_GRAYSCALE ? JCS_GRAYSCALE : JCS_RGB;
 #endif
 	}
 	jpeg_start_decompress(&cinfo);
-
-	if (use_direct && cinfo.output_components == 4) {
-		for (int r = 0; r < ts; r++) {
-			w->rows[r] = direct_dst + (size_t) r * direct_stride;
-		}
-		*direct_written = 1;
-	} else {
-		for (int r = 0; r < ts; r++) {
-			w->rows[r] = w->tile + (size_t) r * (size_t) ts * 4;
-		}
-	}
 
 	while (cinfo.output_scanline < cinfo.output_height) {
 		jpeg_read_scanlines(&cinfo, w->rows + cinfo.output_scanline, cinfo.output_height - cinfo.output_scanline);
@@ -1634,13 +1618,11 @@ static int decode_jpeg(struct worker *w, const unsigned char *data, size_t len, 
 	return 0;
 }
 
-// Returns 0 on success, -1 on error. Sets *has_alpha_chan and *direct_written.
-static int decode_png(struct worker *w, const unsigned char *data, size_t len, unsigned char *direct_dst, size_t direct_stride, int *direct_written, int *has_alpha_chan, const char *url) {
+static int decode_png(struct worker *w, const unsigned char *data, size_t len, int *has_alpha_chan, const char *url) {
 	int ts = w->p->tilesize;
 	png_image image;
 	memset(&image, 0, sizeof(image));
 	image.version = PNG_IMAGE_VERSION;
-	*direct_written = 0;
 
 	if (!png_image_begin_read_from_memory(&image, data, len)) {
 		char errbuf[512];
@@ -1659,15 +1641,7 @@ static int decode_png(struct worker *w, const unsigned char *data, size_t len, u
 	*has_alpha_chan = (image.format & PNG_FORMAT_FLAG_ALPHA) != 0;
 	image.format = PNG_FORMAT_RGBA;
 
-	unsigned char *dst = w->tile;
-	png_int_32 stride = ts * 4;
-	if (direct_dst != NULL) {
-		dst = direct_dst;
-		stride = (png_int_32) direct_stride;
-		*direct_written = 1;
-	}
-
-	if (!png_image_finish_read(&image, NULL, dst, stride, NULL)) {
+	if (!png_image_finish_read(&image, NULL, w->tile, ts * 4, NULL)) {
 		char errbuf[512];
 		snprintf(errbuf, sizeof(errbuf), "PNG error %s: %s", url, image.message);
 		png_image_free(&image);
@@ -1677,14 +1651,14 @@ static int decode_png(struct worker *w, const unsigned char *data, size_t len, u
 	return 0;
 }
 
-static void mark_tile_complete(struct pipeline *p, unsigned int tx, unsigned int ty, int layer, int missing_on_layer0) {
+static void mark_tile_complete(struct pipeline *p, unsigned int ty, int missing_on_layer0) {
 	int b0, b1;
 	tile_band_range(p, ty, &b0, &b1);
 
 	int notify = 0;
 	for (int bi = b0; bi <= b1; bi++) {
 		struct band *band = &p->bands[bi % p->window_size];
-		if (missing_on_layer0) {
+		if (missing_on_layer0 && p->track_opacity) {
 			atomic_store_explicit(&band->has_alpha, 1, memory_order_relaxed);
 		}
 		if (atomic_fetch_sub(&band->remaining, 1) == 1) {
@@ -1697,121 +1671,91 @@ static void mark_tile_complete(struct pipeline *p, unsigned int tx, unsigned int
 		pthread_cond_signal(&p->band_ready_cond);
 		pthread_mutex_unlock(&p->band_lock);
 	}
+}
 
-	// Per-tile layer pipelining: immediately dispatch layer+1 for (tx, ty)
-	if (layer + 1 < p->nurls && !atomic_load_explicit(&p->fatal_error, memory_order_relaxed)) {
-		struct fetch_req req = {tx, ty, layer + 1, 0};
-		frq_push(&p->frq, req, p->multi);
+static int decode_and_composite_buf(struct worker *w, struct buffer *b, unsigned int tx, unsigned int ty, int layer, const char *url, const char *store_cache_path) {
+	struct pipeline *p = w->p;
+	if (atomic_load_explicit(&p->fatal_error, memory_order_relaxed)) {
+		return -1;
+	}
+
+	worker_ensure_decode_bufs(w);
+
+	int tile_has_alpha = 0;
+	if (b->len >= 4 && memcmp(b->buf, "\x89PNG", 4) == 0) {
+		if (decode_png(w, b->buf, b->len, &tile_has_alpha, url) != 0) {
+			return -1;
+		}
+	} else if (b->len >= 2 && memcmp(b->buf, "\xFF\xD8", 2) == 0) {
+		if (decode_jpeg(w, b->buf, b->len, url) != 0) {
+			return -1;
+		}
+	} else {
+		if (b->len != 0) {
+			fprintf(stderr, "Don't recognize file format: %s\n", url);
+		}
+		mark_tile_complete(p, ty, layer == 0);
+		return 0;
+	}
+
+	if (store_cache_path != NULL) {
+		cache_store(store_cache_path, w->id, b->buf, b->len);
+	}
+
+	int xoff = (int) ((long long) (tx - p->tx1) * p->tilesize - p->xa);
+	int yoff = (int) ((long long) (ty - p->ty1) * p->tilesize - p->ya);
+	composite_into_bands(p, w->tile, xoff, yoff, layer, tile_has_alpha);
+	mark_tile_complete(p, ty, 0);
+	return 0;
+}
+
+static void run_cached_chain(struct worker *w, unsigned int tx, unsigned int ty, int start_layer) {
+	struct pipeline *p = w->p;
+	size_t cbuf_sz = strlen(p->cache_dir) + 96;
+	if (w->cache_path_tmp == NULL) {
+		w->cache_path_tmp = xmalloc(cbuf_sz);
+		w->url_tmp = xmalloc(p->maxurl);
+	}
+
+	for (int layer = start_layer; layer < p->nurls; layer++) {
+		if (atomic_load_explicit(&p->fatal_error, memory_order_relaxed)) {
+			break;
+		}
+		const struct url_template *tpl = &p->templates[layer];
+		cache_path_buf(w->cache_path_tmp, cbuf_sz, p->cache_dir, tpl, p->zoom, tx, ty);
+		struct buffer *b = pool_get();
+		if (cache_load(w->cache_path_tmp, b)) {
+			pipeline_report_progress(p, tpl, tx, ty, NULL, " (cached)");
+			template_expand(tpl, p->zoom, tx, ty, w->url_tmp);
+			int rc = decode_and_composite_buf(w, b, tx, ty, layer, w->url_tmp, NULL);
+			pool_put(b);
+			if (rc != 0) {
+				break;
+			}
+		} else {
+			pool_put(b);
+			struct fetch_req req = {tx, ty, layer};
+			frq_push(&p->frq, req, p->multi);
+			break;
+		}
 	}
 }
 
 static void process_decode_task(struct worker *w, struct task *t) {
 	struct pipeline *p = w->p;
-	struct buffer *b = t->data;
+	int rc = decode_and_composite_buf(w, t->data, t->tx, t->ty, t->layer, t->url, t->cache_path);
+	pool_put(t->data);
+	free(t->url);
+	free(t->cache_path);
 
-	if (atomic_load_explicit(&p->fatal_error, memory_order_relaxed)) {
-		goto cleanup;
-	}
-
-	int xoff = (int) ((long long) (t->tx - p->tx1) * p->tilesize - p->xa);
-	int yoff = (int) ((long long) (t->ty - p->ty1) * p->tilesize - p->ya);
-
-	// Check if eligible for zero-copy direct decode into band buffer (Layer 0, fully inside 1 band)
-	unsigned char *direct_dst = NULL;
-	size_t direct_stride = (size_t) p->width * 4;
-	struct band *direct_band = NULL;
-	if (t->layer == 0 && xoff >= 0 && xoff + p->tilesize <= p->width && yoff >= 0 && yoff + p->tilesize <= p->height) {
-		int b0 = yoff / BAND_HEIGHT;
-		int b1 = (yoff + p->tilesize - 1) / BAND_HEIGHT;
-		if (b0 == b1) {
-			direct_band = &p->bands[b0 % p->window_size];
-			direct_dst = direct_band->buf + ((size_t) (yoff - direct_band->y_start) * (size_t) p->width + (size_t) xoff) * 4;
-		}
-	}
-
-	int direct_written = 0;
-	int tile_has_alpha = 0;
-	int ok = 0;
-
-	if (b->len >= 4 && memcmp(b->buf, "\x89PNG", 4) == 0) {
-		if (decode_png(w, b->buf, b->len, direct_dst, direct_stride, &direct_written, &tile_has_alpha, t->url) != 0) {
-			goto cleanup;
-		}
-		ok = 1;
-	} else if (b->len >= 2 && memcmp(b->buf, "\xFF\xD8", 2) == 0) {
-		if (decode_jpeg(w, b->buf, b->len, direct_dst, direct_stride, &direct_written, t->url) != 0) {
-			goto cleanup;
-		}
-		tile_has_alpha = 0;
-		ok = 1;
-	} else {
-		if (b->len != 0) {
-			fprintf(stderr, "Don't recognize file format: %s\n", t->url);
-		}
-		mark_tile_complete(p, t->tx, t->ty, t->layer, t->layer == 0);
-		goto cleanup;
-	}
-
-	if (ok) {
-		if (t->cache_path != NULL) {
-			cache_store(t->cache_path, w->id, b->buf, b->len);
-		}
-
-		if (direct_written) {
-			// If PNG had an alpha channel, scan the directly decoded region while hot in L1/L2 cache
-			if (tile_has_alpha && !atomic_load_explicit(&direct_band->has_alpha, memory_order_relaxed)) {
-				int found = 0;
-				for (int r = 0; r < p->tilesize && !found; r++) {
-					const unsigned char *row = direct_dst + (size_t) r * direct_stride;
-					for (int c = 0; c < p->tilesize; c++) {
-						if (row[c * 4 + 3] != 255) {
-							found = 1;
-							break;
-						}
-					}
-				}
-				if (found) {
-					atomic_store_explicit(&direct_band->has_alpha, 1, memory_order_relaxed);
-				}
-			}
+	if (rc == 0 && t->layer + 1 < p->nurls && !atomic_load_explicit(&p->fatal_error, memory_order_relaxed)) {
+		if (p->cache_dir != NULL) {
+			run_cached_chain(w, t->tx, t->ty, t->layer + 1);
 		} else {
-			composite_into_bands(p, w->tile, xoff, yoff, t->layer, tile_has_alpha);
+			struct fetch_req req = {t->tx, t->ty, t->layer + 1};
+			frq_push(&p->frq, req, p->multi);
 		}
-
-		mark_tile_complete(p, t->tx, t->ty, t->layer, 0);
 	}
-
-cleanup:
-	pool_put(b);
-	free(t->url);
-	free(t->cache_path);
-}
-
-static void process_cache_check_task(struct worker *w, struct task *t) {
-	struct pipeline *p = w->p;
-	if (atomic_load_explicit(&p->fatal_error, memory_order_relaxed)) {
-		free(t->url);
-		free(t->cache_path);
-		return;
-	}
-
-	struct buffer *b = pool_get();
-	if (cache_load(t->cache_path, b)) {
-		pipeline_report_progress(p, t->url, " (cached)");
-		t->data = b;
-		free(t->cache_path);
-		t->cache_path = NULL; // already cached
-		process_decode_task(w, t);
-		return;
-	}
-
-	pool_put(b);
-	free(t->url);
-	free(t->cache_path);
-
-	// Cache miss: ask main curl thread to fetch over HTTP
-	struct fetch_req req = {t->tx, t->ty, t->layer, 1};
-	frq_push(&p->frq, req, p->multi);
 }
 
 static void process_encode_task(struct worker *w, struct task *t) {
@@ -1825,15 +1769,17 @@ static void process_encode_task(struct worker *w, struct task *t) {
 		}
 		const unsigned char *src = ej->band_rgba + (size_t) t->row_start * (size_t) ej->width * 4;
 		png_filter_strip(src, ej->width, t->row_count, ej->spp, ej->level > 0, w->png_filt_buf);
-		png_compress_strip(w->png_filt_buf, need, ej->level, &ej->png_results[t->part_idx]);
+		png_compress_strip(&w->png_strm, &w->png_strm_inited, w->png_filt_buf, need, ej->level, &ej->png_results[t->part_idx]);
 	} else {
-		// TASK_ENCODE_TIFF_TILE
+		if (w->tiff_raw_tb == NULL && ej->compression != COMPRESSION_NONE) {
+			w->tiff_raw_tb = xmalloc((size_t) TIFF_TILE * TIFF_TILE * 4);
+		}
 		struct tiff_tile_result *res = &ej->tiff_results[t->part_idx];
 		res->tile_id = t->tile_id;
 		tiff_compress_tile(
 			ej->band_rgba, ej->width, ej->band_rows, t->tx_px, ej->spp,
 			ej->compression, ej->level,
-			w->deflate_comp, w->zstd_ctx, &w->lzw,
+			&w->tiff_strm, &w->tiff_strm_inited, &w->zstd_ctx, &w->lzw,
 			w->tiff_raw_tb, res);
 	}
 
@@ -1846,31 +1792,39 @@ static void process_encode_task(struct worker *w, struct task *t) {
 
 static void *worker_main(void *arg) {
 	struct worker *w = arg;
+	struct pipeline *p = w->p;
 	struct task t;
-	while (wq_pop(&w->p->wq, &t)) {
+	while (wq_pop(&p->wq, &t)) {
 		if (t.kind == TASK_ENCODE_PNG_STRIP || t.kind == TASK_ENCODE_TIFF_TILE) {
 			process_encode_task(w, &t);
 		} else {
 			if (t.kind == TASK_CACHE_CHECK) {
-				process_cache_check_task(w, &t);
+				run_cached_chain(w, t.tx, t.ty, t.layer);
 			} else {
 				process_decode_task(w, &t);
 			}
-			atomic_fetch_sub_explicit(&w->p->wq.pending_lo, 1, memory_order_relaxed);
+			int prev = atomic_fetch_sub_explicit(&p->wq.pending_lo, 1, memory_order_relaxed);
+			if (prev == p->max_pending_lo && p->multi != NULL) {
+				curl_multi_wakeup(p->multi);
+			}
 		}
 	}
 	return NULL;
 }
 
-/* Band encoding helpers (run on writer thread, fan out compression to worker pool) */
+/* Band encoding helpers */
 
 static int encode_and_write_png_band(struct pipeline *p, const unsigned char *band_rgba, int rows) {
 	struct png_writer *pw = &p->pngw;
+	size_t row_bytes = (size_t) p->width * (size_t) pw->spp + 1;
+	size_t total_bytes = (size_t) rows * row_bytes;
+	int min_parts = (int) ((total_bytes + (256ULL * 1024 * 1024) - 1) / (256ULL * 1024 * 1024));
+	if (min_parts < 1) min_parts = 1;
+
 	int nparts = p->threads;
 	if (nparts > rows) nparts = rows;
-	if (nparts < 1) nparts = 1;
-	// Keep strips at least 16 rows for good deflate compression ratio
-	while (nparts > 1 && rows / nparts < 16) {
+	if (nparts < min_parts) nparts = min_parts;
+	while (nparts > min_parts && rows / nparts < 16) {
 		nparts--;
 	}
 
@@ -1918,7 +1872,6 @@ static int encode_and_write_png_band(struct pipeline *p, const unsigned char *ba
 		pw->running_adler = zng_adler32_combine(pw->running_adler, results[i].adler, (z_off64_t) results[i].uncomp_len);
 		free(results[i].idat_frame);
 	}
-	pw->rows_written += rows;
 
 	pthread_mutex_destroy(&ej.lock);
 	pthread_cond_destroy(&ej.done_cond);
@@ -1971,7 +1924,6 @@ static int encode_and_write_tiff_band(struct pipeline *p, const unsigned char *b
 		}
 		free(results[i].comp);
 	}
-	tw->bands_written++;
 
 	pthread_mutex_destroy(&ej.lock);
 	pthread_cond_destroy(&ej.done_cond);
@@ -1980,147 +1932,10 @@ static int encode_and_write_tiff_band(struct pipeline *p, const unsigned char *b
 	return rc;
 }
 
-/* Rare-case upgrade from optimistic RGB -> RGBA if band k > 0 turns out transparent */
-
-static int png_upgrade_to_rgba(struct pipeline *p) {
-	struct png_writer *pw = &p->pngw;
-	int prev_rows = pw->rows_written;
-	if (png_writer_finish(pw, prev_rows) != 0) {
-		return -1;
-	}
-
-	size_t tmplen = strlen(p->outfile) + 32;
-	char *tmp = xmalloc(tmplen);
-	snprintf(tmp, tmplen, "%s.%ld.rgb.tmp", p->outfile, (long) getpid());
-	if (rename(p->outfile, tmp) != 0) {
-		perror("rename");
-		free(tmp);
-		return -1;
-	}
-
-	if (png_writer_start(pw, p->outfile, p->width, p->height, 4, p->compress_level) != 0) {
-		unlink(tmp);
-		free(tmp);
-		return -1;
-	}
-
-	FILE *in = fopen(tmp, "rb");
-	if (in == NULL) {
-		perror(tmp);
-		unlink(tmp);
-		free(tmp);
-		return -1;
-	}
-
-	png_structp rpng = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
-	png_infop rinfo = rpng ? png_create_info_struct(rpng) : NULL;
-	if (!rpng || !rinfo || setjmp(png_jmpbuf(rpng))) {
-		if (rpng) png_destroy_read_struct(&rpng, &rinfo, NULL);
-		fclose(in);
-		unlink(tmp);
-		free(tmp);
-		return -1;
-	}
-
-	png_init_io(rpng, in);
-	png_read_info(rpng, rinfo);
-	png_set_add_alpha(rpng, 0xFF, PNG_FILLER_AFTER);
-	png_read_update_info(rpng, rinfo);
-
-	unsigned char *band_buf = xmalloc((size_t) p->width * BAND_HEIGHT * 4);
-	png_bytep row_ptrs[BAND_HEIGHT];
-	for (int r = 0; r < BAND_HEIGHT; r++) {
-		row_ptrs[r] = band_buf + (size_t) r * (size_t) p->width * 4;
-	}
-
-	int rc = 0;
-	for (int y = 0; y < prev_rows; y += BAND_HEIGHT) {
-		int cnt = prev_rows - y < BAND_HEIGHT ? prev_rows - y : BAND_HEIGHT;
-		png_read_rows(rpng, row_ptrs, NULL, (png_uint_32) cnt);
-		if (encode_and_write_png_band(p, band_buf, cnt) != 0) {
-			rc = -1;
-			break;
-		}
-	}
-
-	free(band_buf);
-	png_destroy_read_struct(&rpng, &rinfo, NULL);
-	fclose(in);
-	unlink(tmp);
-	free(tmp);
-	return rc;
-}
-
-static int tiff_upgrade_to_rgba(struct pipeline *p) {
-	struct tiff_writer *tw = &p->tiffw;
-	int prev_bands = tw->bands_written;
-	tiff_writer_close(tw);
-
-	size_t tmplen = strlen(p->outfile) + 32;
-	char *tmp = xmalloc(tmplen);
-	snprintf(tmp, tmplen, "%s.%ld.rgb.tmp", p->outfile, (long) getpid());
-	if (rename(p->outfile, tmp) != 0) {
-		perror("rename");
-		free(tmp);
-		return -1;
-	}
-
-	if (tiff_writer_start(tw, p->outfile, p->width, p->height, 4, p->tiff_compression, p->compress_level, p->px, p->py, p->minx, p->maxy) != 0) {
-		unlink(tmp);
-		free(tmp);
-		return -1;
-	}
-
-	TIFF *old = TIFFOpen(tmp, "r");
-	if (old == NULL) {
-		unlink(tmp);
-		free(tmp);
-		return -1;
-	}
-
-	unsigned char *band_buf = xmalloc((size_t) p->width * BAND_HEIGHT * 4);
-	unsigned char *rgb_tile = xmalloc((size_t) TIFF_TILE * TIFF_TILE * 3);
-	int rc = 0;
-
-	for (int bi = 0; bi < prev_bands && rc == 0; bi++) {
-		int y_start = bi * BAND_HEIGHT;
-		int rows = p->height - y_start < BAND_HEIGHT ? p->height - y_start : BAND_HEIGHT;
-		for (int tx_px = 0; tx_px < p->width; tx_px += TIFF_TILE) {
-			uint32_t tid = TIFFComputeTile(old, (uint32_t) tx_px, (uint32_t) y_start, 0, 0);
-			if (TIFFReadEncodedTile(old, tid, rgb_tile, (tmsize_t) TIFF_TILE * TIFF_TILE * 3) < 0) {
-				rc = -1;
-				break;
-			}
-			int cols = p->width - tx_px < TIFF_TILE ? p->width - tx_px : TIFF_TILE;
-			for (int r = 0; r < rows; r++) {
-				const unsigned char *s = rgb_tile + (size_t) r * TIFF_TILE * 3;
-				unsigned char *d = band_buf + ((size_t) r * (size_t) p->width + (size_t) tx_px) * 4;
-				for (int c = 0; c < cols; c++, s += 3, d += 4) {
-					d[0] = s[0];
-					d[1] = s[1];
-					d[2] = s[2];
-					d[3] = 255;
-				}
-			}
-		}
-		if (rc == 0) {
-			rc = encode_and_write_tiff_band(p, band_buf, y_start, rows);
-		}
-	}
-
-	free(rgb_tile);
-	free(band_buf);
-	TIFFClose(old);
-	unlink(tmp);
-	free(tmp);
-	return rc;
-}
-
 static int band_check_has_alpha(const struct band *b, int width) {
 	if (!atomic_load_explicit(&b->has_alpha, memory_order_relaxed)) {
 		return 0;
 	}
-	// If layer > 0 painted over transparent layer 0 pixels, verify whether any alpha < 255 remains
 	if (atomic_load_explicit(&b->multi_layer_touched, memory_order_relaxed)) {
 		size_t pixels = (size_t) width * (size_t) b->rows;
 		const unsigned char *buf = b->buf;
@@ -2134,56 +1949,46 @@ static int band_check_has_alpha(const struct band *b, int width) {
 	return 1;
 }
 
+static int wait_band_ready(struct pipeline *p, int bi) {
+	struct band *band = &p->bands[bi % p->window_size];
+	pthread_mutex_lock(&p->band_lock);
+	while ((band->index != bi || atomic_load(&band->remaining) > 0) && !atomic_load(&p->fatal_error)) {
+		pthread_cond_wait(&p->band_ready_cond, &p->band_lock);
+	}
+	pthread_mutex_unlock(&p->band_lock);
+	return !atomic_load(&p->fatal_error);
+}
+
 static void *writer_main(void *arg) {
 	struct pipeline *p = arg;
 	int cur_spp = 0;
 
 	for (int bi = 0; bi < p->nbands; bi++) {
-		struct band *band = &p->bands[bi % p->window_size];
-
-		pthread_mutex_lock(&p->band_lock);
-		while ((band->index != bi || atomic_load(&band->remaining) > 0) && !atomic_load(&p->fatal_error)) {
-			pthread_cond_wait(&p->band_ready_cond, &p->band_lock);
-		}
-		pthread_mutex_unlock(&p->band_lock);
-
-		if (atomic_load(&p->fatal_error)) {
+		if (!wait_band_ready(p, bi)) {
 			break;
 		}
-
-		int has_alpha = band_check_has_alpha(band, p->width);
 
 		if (bi == 0) {
 			if (p->channel_mode == CHANNELS_RGB) {
 				cur_spp = 3;
 			} else if (p->channel_mode == CHANNELS_RGBA) {
 				cur_spp = 4;
-			} else if (has_alpha) {
-				cur_spp = 4;
-			} else if (p->outfile == NULL && p->nbands > p->window_size) {
-				// Non-seekable stdout with streaming bands: use RGBA safely
-				cur_spp = 4;
-			} else {
-				// If stdout and all bands fit in window, wait for remaining bands to know exact opacity
-				if (p->outfile == NULL && p->nbands > 1) {
-					int any_alpha = 0;
-					for (int j = 1; j < p->nbands; j++) {
-						struct band *bj = &p->bands[j % p->window_size];
-						pthread_mutex_lock(&p->band_lock);
-						while ((bj->index != j || atomic_load(&bj->remaining) > 0) && !atomic_load(&p->fatal_error)) {
-							pthread_cond_wait(&p->band_ready_cond, &p->band_lock);
-						}
-						pthread_mutex_unlock(&p->band_lock);
-						if (atomic_load(&p->fatal_error)) break;
-						if (band_check_has_alpha(bj, p->width)) {
-							any_alpha = 1;
-						}
+			} else if (p->nbands <= p->window_size) {
+				int any_alpha = band_check_has_alpha(&p->bands[0], p->width);
+				for (int j = 1; j < p->nbands; j++) {
+					if (!wait_band_ready(p, j)) {
+						break;
 					}
-					if (atomic_load(&p->fatal_error)) break;
-					cur_spp = any_alpha ? 4 : 3;
-				} else {
-					cur_spp = 3;
+					if (band_check_has_alpha(&p->bands[j], p->width)) {
+						any_alpha = 1;
+					}
 				}
+				if (atomic_load(&p->fatal_error)) {
+					break;
+				}
+				cur_spp = any_alpha ? 4 : 3;
+			} else {
+				cur_spp = 4;
 			}
 
 			if (p->outfmt == OUTFMT_PNG) {
@@ -2197,16 +2002,9 @@ static void *writer_main(void *arg) {
 					break;
 				}
 			}
-		} else if (has_alpha && cur_spp == 3 && p->channel_mode == CHANNELS_AUTO && p->outfile != NULL) {
-			// Rare case: band 0 was opaque, later band has transparency -> lossless upgrade to RGBA
-			cur_spp = 4;
-			int rc = (p->outfmt == OUTFMT_PNG) ? png_upgrade_to_rgba(p) : tiff_upgrade_to_rgba(p);
-			if (rc != 0) {
-				pipeline_set_error(p, "Failed to upgrade output from RGB to RGBA");
-				break;
-			}
 		}
 
+		struct band *band = &p->bands[bi % p->window_size];
 		int rc;
 		if (p->outfmt == OUTFMT_PNG) {
 			rc = encode_and_write_png_band(p, band->buf, band->rows);
@@ -2218,12 +2016,15 @@ static void *writer_main(void *arg) {
 			break;
 		}
 
-		// Recycle this band slot for band (bi + window_size) and wake fetcher
-		pthread_mutex_lock(&p->band_lock);
-		p->next_write_band = bi + 1;
+		// Zero and prepare recycled band slot outside band_lock (writer owns it exclusively)
 		int next_bi = bi + p->window_size;
 		if (next_bi < p->nbands) {
 			band_prepare(p, band, next_bi);
+		}
+
+		pthread_mutex_lock(&p->band_lock);
+		p->next_write_band = bi + 1;
+		if (next_bi < p->nbands) {
 			p->window_tail_band = next_bi + 1;
 		}
 		pthread_mutex_unlock(&p->band_lock);
@@ -2237,7 +2038,7 @@ static void *writer_main(void *arg) {
 
 	if (!atomic_load(&p->fatal_error)) {
 		if (p->outfmt == OUTFMT_PNG && p->pngw.started) {
-			if (png_writer_finish(&p->pngw, 0) != 0) {
+			if (png_writer_finish(&p->pngw) != 0) {
 				pipeline_set_error(p, "Failed finalizing PNG output");
 			}
 		} else if (p->outfmt == OUTFMT_GEOTIFF && p->tiffw.started) {
@@ -2279,8 +2080,6 @@ struct retry_entry {
 
 static void run_fetcher(struct pipeline *p, int parallel, unsigned int retries, unsigned int retry_delay, const char *socks5_hostname) {
 	struct slot *slots = xcalloc((size_t) parallel, sizeof(struct slot));
-	uint64_t rng = ((uint64_t) getpid() << 32) ^ (uint64_t) time(NULL) ^ 0x9E3779B97F4A7C15ULL;
-	if (rng == 0) rng = 1;
 
 	for (int i = 0; i < parallel; i++) {
 		struct slot *s = &slots[i];
@@ -2307,18 +2106,15 @@ static void run_fetcher(struct pipeline *p, int parallel, unsigned int retries, 
 	struct retry_entry *pending = NULL;
 	size_t npending = 0, pending_cap = 0;
 
-	// Local queue of ready HTTP fetches (cache misses or non-cached layer>0 followups)
-	struct fetch_req *http_ready = NULL;
-	size_t http_head = 0, http_count = 0, http_cap = 0;
+	struct fetch_ring http_ready;
+	fetch_ring_init(&http_ready, (size_t) parallel * 2);
 
-	unsigned int next_row = 0; // next source tile row (0 .. nty - 1) to enqueue for layer 0
-	unsigned int next_col = 0; // next column (0 .. ntx - 1) within next_row
+	unsigned int next_row = 0;
+	unsigned int next_col = 0;
 	int active = 0;
-	const int max_pending_lo = parallel * 2 + p->threads * 4;
 	size_t cache_buf_sz = p->cache_dir ? strlen(p->cache_dir) + 96 : 0;
 
 	while (!atomic_load(&p->fatal_error)) {
-		// Check if all bands have been written
 		pthread_mutex_lock(&p->band_lock);
 		int tail_band = p->window_tail_band;
 		int done_bands = (p->next_write_band >= p->nbands);
@@ -2327,85 +2123,42 @@ static void run_fetcher(struct pipeline *p, int parallel, unsigned int retries, 
 			break;
 		}
 
-		// Drain worker -> fetcher requests (cache misses & next-layer triggers)
+		// Drain worker -> fetcher requests (cache misses or non-cached next-layer followups)
 		struct fetch_req req;
 		while (frq_pop(&p->frq, &req)) {
-			if (p->cache_dir != NULL && !req.skip_cache) {
-				// Layer > 0 with cache enabled: check cache in worker pool first
-				struct task t;
-				memset(&t, 0, sizeof(t));
-				t.kind = TASK_CACHE_CHECK;
-				t.tx = req.tx;
-				t.ty = req.ty;
-				t.layer = req.layer;
-				t.url = xmalloc(p->maxurl);
-				template_expand(&p->templates[req.layer], p->zoom, req.tx, req.ty, &rng, t.url);
-				t.cache_path = xmalloc(cache_buf_sz);
-				cache_path_buf(t.cache_path, cache_buf_sz, p->cache_dir, &p->templates[req.layer], p->zoom, req.tx, req.ty);
-				wq_push_lo(&p->wq, t);
-			} else {
-				if (http_count == http_cap) {
-					size_t ncap = http_cap ? http_cap * 2 : 64;
-					struct fetch_req *nh = xmalloc(ncap * sizeof(struct fetch_req));
-					size_t first = http_cap - http_head;
-					if (first > http_count) first = http_count;
-					if (first > 0) memcpy(nh, http_ready + http_head, first * sizeof(struct fetch_req));
-					if (http_count > first) memcpy(nh + first, http_ready, (http_count - first) * sizeof(struct fetch_req));
-					free(http_ready);
-					http_ready = nh;
-					http_cap = ncap;
-					http_head = 0;
-				}
-				http_ready[(http_head + http_count) % http_cap] = req;
-				http_count++;
-			}
+			fetch_ring_push(&http_ready, req);
 		}
 
 		// Dispatch new Layer 0 tiles whose overlapping bands are within [0, tail_band)
 		while (next_row < p->nty) {
 			int b0, b1;
 			tile_band_range(p, p->ty1 + next_row, &b0, &b1);
+			if (b1 < 0) {
+				next_row++;
+				next_col = 0;
+				continue;
+			}
 			if (b1 >= tail_band) {
-				break; // Wait for writer to advance band window
+				break;
 			}
 
-			// Backpressure: don't flood decode/cache queue beyond memory bound
 			if (p->cache_dir != NULL) {
-				if (atomic_load_explicit(&p->wq.pending_lo, memory_order_relaxed) >= max_pending_lo) {
+				if (atomic_load_explicit(&p->wq.pending_lo, memory_order_relaxed) >= p->max_pending_lo) {
 					break;
 				}
-				unsigned int tx = p->tx1 + next_col;
-				unsigned int ty = p->ty1 + next_row;
 				struct task t;
 				memset(&t, 0, sizeof(t));
 				t.kind = TASK_CACHE_CHECK;
-				t.tx = tx;
-				t.ty = ty;
+				t.tx = p->tx1 + next_col;
+				t.ty = p->ty1 + next_row;
 				t.layer = 0;
-				t.url = xmalloc(p->maxurl);
-				template_expand(&p->templates[0], p->zoom, tx, ty, &rng, t.url);
-				t.cache_path = xmalloc(cache_buf_sz);
-				cache_path_buf(t.cache_path, cache_buf_sz, p->cache_dir, &p->templates[0], p->zoom, tx, ty);
 				wq_push_lo(&p->wq, t);
 			} else {
-				if (http_count >= (size_t) parallel * 2) {
+				if (http_ready.count >= (size_t) parallel * 2) {
 					break;
 				}
-				struct fetch_req nr = {p->tx1 + next_col, p->ty1 + next_row, 0, 1};
-				if (http_count == http_cap) {
-					size_t ncap = http_cap ? http_cap * 2 : 64;
-					struct fetch_req *nh = xmalloc(ncap * sizeof(struct fetch_req));
-					size_t first = http_cap - http_head;
-					if (first > http_count) first = http_count;
-					if (first > 0) memcpy(nh, http_ready + http_head, first * sizeof(struct fetch_req));
-					if (http_count > first) memcpy(nh + first, http_ready, (http_count - first) * sizeof(struct fetch_req));
-					free(http_ready);
-					http_ready = nh;
-					http_cap = ncap;
-					http_head = 0;
-				}
-				http_ready[(http_head + http_count) % http_cap] = nr;
-				http_count++;
+				struct fetch_req nr = {p->tx1 + next_col, p->ty1 + next_row, 0};
+				fetch_ring_push(&http_ready, nr);
 			}
 
 			next_col++;
@@ -2415,9 +2168,9 @@ static void run_fetcher(struct pipeline *p, int parallel, unsigned int retries, 
 			}
 		}
 
-		// Start HTTP transfers up to parallel limit (apply backpressure if decode queue is full)
+		// Start HTTP transfers up to parallel limit
 		double now = now_seconds();
-		while (active < parallel && atomic_load_explicit(&p->wq.pending_lo, memory_order_relaxed) < max_pending_lo) {
+		while (active < parallel && atomic_load_explicit(&p->wq.pending_lo, memory_order_relaxed) < p->max_pending_lo) {
 			unsigned int tx = 0, ty = 0;
 			int layer = -1;
 			unsigned int attempt = 0;
@@ -2433,12 +2186,10 @@ static void run_fetcher(struct pipeline *p, int parallel, unsigned int retries, 
 				}
 			}
 			if (layer < 0) {
-				if (http_count == 0) {
+				if (http_ready.count == 0) {
 					break;
 				}
-				struct fetch_req hr = http_ready[http_head];
-				http_head = (http_head + 1) % http_cap;
-				http_count--;
+				struct fetch_req hr = fetch_ring_pop(&http_ready);
 				tx = hr.tx;
 				ty = hr.ty;
 				layer = hr.layer;
@@ -2448,7 +2199,7 @@ static void run_fetcher(struct pipeline *p, int parallel, unsigned int retries, 
 			struct slot *s = slots;
 			while (s->busy) s++;
 
-			template_expand(&p->templates[layer], p->zoom, tx, ty, &rng, s->url);
+			template_expand(&p->templates[layer], p->zoom, tx, ty, s->url);
 			if (p->cache_dir != NULL) {
 				s->cache_path = xmalloc(cache_buf_sz);
 				cache_path_buf(s->cache_path, cache_buf_sz, p->cache_dir, &p->templates[layer], p->zoom, tx, ty);
@@ -2491,35 +2242,49 @@ static void run_fetcher(struct pipeline *p, int parallel, unsigned int retries, 
 				long status = 0;
 				curl_easy_getinfo(easy, CURLINFO_RESPONSE_CODE, &status);
 
-				if (res == CURLE_OK && !retryable_http_status(status)) {
-					if (status == 404) {
-						pipeline_report_progress(p, s->url, " (missing)");
-						pool_put(s->data);
-						free(s->cache_path);
-						mark_tile_complete(p, s->tx, s->ty, s->layer, s->layer == 0);
-					} else {
-						pipeline_report_progress(p, s->url, "");
-						if (status < 200 || status > 299) {
-							free(s->cache_path);
-							s->cache_path = NULL;
+				if (res == CURLE_OK && status == 404) {
+					pipeline_report_progress(p, &p->templates[s->layer], s->tx, s->ty, s->url, " (missing)");
+					pool_put(s->data);
+					free(s->cache_path);
+					s->data = NULL;
+					s->cache_path = NULL;
+					mark_tile_complete(p, s->ty, s->layer == 0);
+					if (s->layer + 1 < p->nurls) {
+						if (p->cache_dir != NULL) {
+							struct task nt;
+							memset(&nt, 0, sizeof(nt));
+							nt.kind = TASK_CACHE_CHECK;
+							nt.tx = s->tx;
+							nt.ty = s->ty;
+							nt.layer = s->layer + 1;
+							wq_push_lo(&p->wq, nt);
+						} else {
+							struct fetch_req nr = {s->tx, s->ty, s->layer + 1};
+							fetch_ring_push(&http_ready, nr);
 						}
-						struct task t;
-						memset(&t, 0, sizeof(t));
-						t.kind = TASK_DECODE;
-						t.data = s->data;
-						t.tx = s->tx;
-						t.ty = s->ty;
-						t.layer = s->layer;
-						t.url = xstrdup(s->url);
-						t.cache_path = s->cache_path;
-						wq_push_lo(&p->wq, t);
 					}
+					continue;
+				}
+
+				if (res == CURLE_OK && status >= 200 && status <= 299) {
+					pipeline_report_progress(p, &p->templates[s->layer], s->tx, s->ty, s->url, "");
+					struct task t;
+					memset(&t, 0, sizeof(t));
+					t.kind = TASK_DECODE;
+					t.data = s->data;
+					t.tx = s->tx;
+					t.ty = s->ty;
+					t.layer = s->layer;
+					t.url = xstrdup(s->url);
+					t.cache_path = s->cache_path;
+					wq_push_lo(&p->wq, t);
 					s->data = NULL;
 					s->cache_path = NULL;
 					continue;
 				}
 
-				if ((res != CURLE_OK && !retryable_curl_error(res)) || s->attempt >= retries) {
+				int retryable = (res != CURLE_OK) ? retryable_curl_error(res) : retryable_http_status(status);
+				if (!retryable || s->attempt >= retries) {
 					char errbuf[512];
 					if (res != CURLE_OK) {
 						snprintf(errbuf, sizeof(errbuf), "Can't retrieve %s: %s", s->url, curl_easy_strerror(res));
@@ -2568,13 +2333,12 @@ static void run_fetcher(struct pipeline *p, int parallel, unsigned int retries, 
 			}
 		}
 
-		if (completed || http_count > 0) {
-			if (active < parallel && atomic_load_explicit(&p->wq.pending_lo, memory_order_relaxed) < max_pending_lo) {
-				continue;
-			}
+		if ((completed || http_ready.count > 0) && active < parallel &&
+		    atomic_load_explicit(&p->wq.pending_lo, memory_order_relaxed) < p->max_pending_lo) {
+			continue;
 		}
 
-		int timeout = 50; // short poll ceiling so worker backpressure wakes smoothly
+		int timeout = 1000;
 		if (npending > 0) {
 			double earliest = pending[0].ready_at;
 			for (size_t r = 1; r < npending; r++) {
@@ -2591,7 +2355,7 @@ static void run_fetcher(struct pipeline *p, int parallel, unsigned int retries, 
 	}
 
 	free(pending);
-	free(http_ready);
+	free(http_ready.items);
 
 cleanup:
 	for (int i = 0; i < parallel; i++) {
@@ -2620,7 +2384,6 @@ static void write_worldfile(const char *outfile, int outfmt, double px, double p
 	memcpy(worldfile_filename, outfile, stem);
 	strcpy(worldfile_filename + stem, ext);
 
-	// ESRI World File uses center of the upper-left pixel
 	double wfvals[6];
 	wfvals[0] = px;
 	wfvals[1] = 0.0;
@@ -2635,9 +2398,16 @@ static void write_worldfile(const char *outfile, int outfmt, double px, double p
 		exit(EXIT_FAILURE);
 	}
 	for (int i = 0; i < 6; i++) {
-		fprintf(fp, "%24.10f\n", wfvals[i]);
+		if (fprintf(fp, "%24.10f\n", wfvals[i]) < 0) {
+			fprintf(stderr, "Failed writing World File `%s'\n", worldfile_filename);
+			fclose(fp);
+			exit(EXIT_FAILURE);
+		}
 	}
-	fclose(fp);
+	if (fclose(fp) != 0) {
+		fprintf(stderr, "Failed closing World File `%s'\n", worldfile_filename);
+		exit(EXIT_FAILURE);
+	}
 	fprintf(stderr, "World file written to '%s'.\n", worldfile_filename);
 	free(worldfile_filename);
 }
@@ -2760,11 +2530,11 @@ int main(int argc, char **argv) {
 		exit(EXIT_FAILURE);
 	}
 
-	double minlat = atof(argv[optind]);
-	double minlon = atof(argv[optind + 1]);
-	double maxlat = atof(argv[optind + 2]);
-	double maxlon = atof(argv[optind + 3]);
-	int zoom = atoi(argv[optind + 4]);
+	double minlat = parse_double_arg("latitude", argv[optind]);
+	double minlon = parse_double_arg("longitude", argv[optind + 1]);
+	double maxlat = centered ? 0.0 : parse_double_arg("maxlat", argv[optind + 2]);
+	double maxlon = centered ? 0.0 : parse_double_arg("maxlon", argv[optind + 3]);
+	int zoom = parse_int_arg("zoom", argv[optind + 4]);
 
 	if (zoom < 0 || zoom > MAX_ZOOM) {
 		fprintf(stderr, "Zoom %d out of range (0 to %d)\n", zoom, MAX_ZOOM);
@@ -2785,10 +2555,6 @@ int main(int argc, char **argv) {
 	} else {
 		if (outfile == NULL) {
 			fprintf(stderr, "Can't write TIFF to stdout, sorry\n");
-			exit(EXIT_FAILURE);
-		}
-		if (!TIFFIsCODECConfigured((uint16_t) tiff_compression)) {
-			fprintf(stderr, "This libtiff doesn't support the requested compression\n");
 			exit(EXIT_FAILURE);
 		}
 		if (compress_level >= 0 && tiff_compression == COMPRESSION_ADOBE_DEFLATE && (compress_level < 1 || compress_level > 9)) {
@@ -2831,8 +2597,8 @@ int main(int argc, char **argv) {
 		uint64_t cx, cy;
 		latlon2tile(minlat, minlon, WORLD_BITS, &cx, &cy);
 
-		int width_arg = atoi(argv[optind + 2]);
-		int height_arg = atoi(argv[optind + 3]);
+		int width_arg = parse_int_arg("width", argv[optind + 2]);
+		int height_arg = parse_int_arg("height", argv[optind + 3]);
 		if (width_arg <= 0 || height_arg <= 0 || width_arg > MAX_DIMENSION || height_arg > MAX_DIMENSION) {
 			fprintf(stderr, "Width/height out of range: %d %d\n", width_arg, height_arg);
 			exit(EXIT_FAILURE);
@@ -2853,25 +2619,6 @@ int main(int argc, char **argv) {
 		latlon2tile(minlat, maxlon, WORLD_BITS, &x2, &y2);
 	}
 
-	unsigned int tx1 = (unsigned int) (x1 >> shift);
-	unsigned int ty1 = (unsigned int) (y1 >> shift);
-	unsigned int tx2 = (unsigned int) (x2 >> shift);
-	unsigned int ty2 = (unsigned int) (y2 >> shift);
-
-	double miny, minx, maxy, maxx;
-	projectlatlon(minlat, minlon, &minx, &miny);
-	projectlatlon(maxlat, maxlon, &maxx, &maxy);
-
-	fprintf(stderr, "==Geodetic Bounds  (EPSG:4326): %.17g,%.17g to %.17g,%.17g\n", minlat, minlon, maxlat, maxlon);
-	fprintf(stderr, "==Projected Bounds (EPSG:3857): %.17g,%.17g to %.17g,%.17g\n", miny, minx, maxy, maxx);
-	fprintf(stderr, "==Zoom Level: %d\n", zoom);
-	fprintf(stderr, "==Upper Left Tile: x:%u y:%u\n", tx1, ty1);
-	fprintf(stderr, "==Lower Right Tile: x:%u y:%u\n", tx2, ty2);
-
-	int xa = (int) (((x1 >> pshift) & 0xFF) * (uint64_t) tilesize / 256);
-	int ya = (int) (((y1 >> pshift) & 0xFF) * (uint64_t) tilesize / 256);
-
-	// Overflow-safe dimension computation
 	if (x2 < x1 || y2 < y1) {
 		fprintf(stderr, "Empty area: check that the bounding box is minlat minlon maxlat maxlon\n");
 		exit(EXIT_FAILURE);
@@ -2885,20 +2632,47 @@ int main(int argc, char **argv) {
 	}
 	int width = (int) (dx_px * (uint64_t) tilesize / 256);
 	int height = (int) (dy_px * (uint64_t) tilesize / 256);
-	fprintf(stderr, "==Raster Size: %dx%d\n", width, height);
-
 	if (width <= 0 || height <= 0) {
 		fprintf(stderr, "Empty area: check that the bounding box is minlat minlon maxlat maxlon\n");
 		exit(EXIT_FAILURE);
 	}
 
+	int xa = (int) (((x1 >> pshift) & 0xFF) * (uint64_t) tilesize / 256);
+	int ya = (int) (((y1 >> pshift) & 0xFF) * (uint64_t) tilesize / 256);
+
+	// Derive exact contributing tile range from the half-open pixel rectangle [0, width) x [0, height)
+	unsigned int tx1 = (unsigned int) (x1 >> shift);
+	unsigned int ty1 = (unsigned int) (y1 >> shift);
+	unsigned int ntx = (unsigned int) (((uint64_t) xa + (uint64_t) width - 1) / (uint64_t) tilesize + 1);
+	unsigned int nty = (unsigned int) (((uint64_t) ya + (uint64_t) height - 1) / (uint64_t) tilesize + 1);
+	unsigned int tx2 = tx1 + ntx - 1;
+	unsigned int ty2 = ty1 + nty - 1;
+
+	double miny, minx, maxy, maxx;
+	projectlatlon(minlat, minlon, &minx, &miny);
+	projectlatlon(maxlat, maxlon, &maxx, &maxy);
+
+	fprintf(stderr, "==Geodetic Bounds  (EPSG:4326): %.17g,%.17g to %.17g,%.17g\n", minlat, minlon, maxlat, maxlon);
+	fprintf(stderr, "==Projected Bounds (EPSG:3857): %.17g,%.17g to %.17g,%.17g\n", miny, minx, maxy, maxx);
+	fprintf(stderr, "==Zoom Level: %d\n", zoom);
+	fprintf(stderr, "==Upper Left Tile: x:%u y:%u\n", tx1, ty1);
+	fprintf(stderr, "==Lower Right Tile: x:%u y:%u\n", tx2, ty2);
+	fprintf(stderr, "==Raster Size: %dx%d\n", width, height);
+
 	double px = (maxx - minx) / width;
 	double py = fabs(maxy - miny) / height;
 	fprintf(stderr, "==Pixel Size: x:%.17g y:%.17g\n", px, py);
 
+	long long total_tiles = (long long) ntx * (long long) nty * (long long) nurls;
 	if (threads == 0) {
 		long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
 		threads = ncpu < 1 ? 1 : (ncpu > 256 ? 256 : (int) ncpu);
+	}
+	if ((long long) threads > total_tiles) {
+		threads = (int) total_tiles;
+	}
+	if (threads < 1) {
+		threads = 1;
 	}
 
 	init_alpha_recip();
@@ -2911,8 +2685,8 @@ int main(int argc, char **argv) {
 	p.zoom = zoom;
 	p.tx1 = tx1;
 	p.ty1 = ty1;
-	p.ntx = tx2 - tx1 + 1;
-	p.nty = ty2 - ty1 + 1;
+	p.ntx = ntx;
+	p.nty = nty;
 	p.xa = xa;
 	p.ya = ya;
 	p.nurls = nurls;
@@ -2929,26 +2703,44 @@ int main(int argc, char **argv) {
 	p.minx = minx;
 	p.maxy = maxy;
 	p.threads = threads;
+	p.max_pending_lo = parallel * 2 + threads * 4;
 	p.nbands = (height + BAND_HEIGHT - 1) / BAND_HEIGHT;
 
-	int min_window = (tilesize + BAND_HEIGHT - 1) / BAND_HEIGHT + 2;
-	int target_window = min_window < 4 ? 4 : min_window;
-	// Keep multiple rows in flight so parallel downloads & 32-core decode stay saturated
-	if (p.ntx < (unsigned int) (parallel + threads)) {
-		int extra = (parallel + threads + (int) p.ntx - 1) / (int) p.ntx + 1;
-		if (extra > target_window) target_window = extra;
-		if (target_window > 16) target_window = 16;
+	// Single precomputed expected-tile count per band + max overlapping band span
+	p.expected_tiles = xcalloc((size_t) p.nbands, sizeof(int));
+	int max_span = 1;
+	for (unsigned int row = 0; row < nty; row++) {
+		int b0, b1;
+		tile_band_range(&p, ty1 + row, &b0, &b1);
+		if (b1 < b0) continue;
+		int span = b1 - b0 + 1;
+		if (span > max_span) max_span = span;
+		for (int bi = b0; bi <= b1; bi++) {
+			p.expected_tiles[bi] += (int) ntx * nurls;
+		}
 	}
+
+	// Never shrink window below the widest tile span (+1 lookahead)
+	int min_window = max_span + 1;
+	int lookahead = 4;
+	if (ntx < (unsigned int) (parallel + threads)) {
+		int extra = (parallel + threads + (int) ntx - 1) / (int) ntx + 1;
+		if (extra > 16) extra = 16;
+		if (extra > lookahead) lookahead = extra;
+	}
+	int target_window = min_window > lookahead ? min_window : lookahead;
 	if (target_window > p.nbands) target_window = p.nbands;
 	p.window_size = target_window;
+	p.track_opacity = (channel_mode == CHANNELS_AUTO && p.nbands <= p.window_size);
 
 	pthread_mutex_init(&p.band_lock, NULL);
 	pthread_cond_init(&p.band_ready_cond, NULL);
 	pthread_mutex_init(&p.log_lock, NULL);
 	pthread_mutex_init(&p.err_lock, NULL);
 	atomic_init(&p.done_tiles, 0);
+	atomic_init(&p.last_log_ms, 0);
 	atomic_init(&p.fatal_error, 0);
-	p.total_tiles = (long long) p.ntx * (long long) p.nty * (long long) nurls;
+	p.total_tiles = total_tiles;
 
 	p.bands = xcalloc((size_t) p.window_size, sizeof(struct band));
 	size_t band_bytes = (size_t) width * BAND_HEIGHT * 4;
@@ -2967,8 +2759,8 @@ int main(int argc, char **argv) {
 	p.next_write_band = 0;
 	p.window_tail_band = p.window_size;
 
-	wq_init(&p.wq, (size_t) (parallel * 2 + threads * 4));
-	frq_init(&p.frq, (size_t) (parallel * 2 + threads * 4));
+	wq_init(&p.wq, (size_t) p.max_pending_lo);
+	frq_init(&p.frq, (size_t) p.max_pending_lo);
 
 	curl_global_init(CURL_GLOBAL_DEFAULT);
 	p.multi = curl_multi_init();
@@ -2979,22 +2771,10 @@ int main(int argc, char **argv) {
 	curl_multi_setopt(p.multi, CURLMOPT_PIPELINING, CURLPIPE_MULTIPLEX);
 
 	struct worker *workers = xcalloc((size_t) threads, sizeof(struct worker));
-	int deflate_lvl = (outfmt == OUTFMT_GEOTIFF && tiff_compression == COMPRESSION_ADOBE_DEFLATE && compress_level >= 1) ? compress_level : 6;
 	for (int i = 0; i < threads; i++) {
-		struct worker *w = &workers[i];
-		w->id = i;
-		w->p = &p;
-		w->tile = xmalloc((size_t) tilesize * (size_t) tilesize * 4);
-		w->rows = xmalloc((size_t) tilesize * sizeof(JSAMPROW));
-		if (outfmt == OUTFMT_GEOTIFF) {
-			w->tiff_raw_tb = xmalloc((size_t) TIFF_TILE * TIFF_TILE * 4);
-			if (tiff_compression == COMPRESSION_ADOBE_DEFLATE) {
-				w->deflate_comp = libdeflate_alloc_compressor(deflate_lvl);
-			} else if (tiff_compression == COMPRESSION_ZSTD) {
-				w->zstd_ctx = ZSTD_createCCtx();
-			}
-		}
-		if (pthread_create(&w->thread, NULL, worker_main, w) != 0) {
+		workers[i].id = i;
+		workers[i].p = &p;
+		if (pthread_create(&workers[i].thread, NULL, worker_main, &workers[i]) != 0) {
 			fprintf(stderr, "Can't start worker thread\n");
 			exit(EXIT_FAILURE);
 		}
@@ -3017,7 +2797,10 @@ int main(int argc, char **argv) {
 		free(workers[i].rows);
 		free(workers[i].tiff_raw_tb);
 		free(workers[i].png_filt_buf);
-		if (workers[i].deflate_comp) libdeflate_free_compressor(workers[i].deflate_comp);
+		free(workers[i].cache_path_tmp);
+		free(workers[i].url_tmp);
+		if (workers[i].png_strm_inited) zng_deflateEnd(&workers[i].png_strm);
+		if (workers[i].tiff_strm_inited) zng_deflateEnd(&workers[i].tiff_strm);
 		if (workers[i].zstd_ctx) ZSTD_freeCCtx(workers[i].zstd_ctx);
 	}
 	free(workers);
@@ -3030,6 +2813,7 @@ int main(int argc, char **argv) {
 		free(p.bands[i].buf);
 	}
 	free(p.bands);
+	free(p.expected_tiles);
 	wq_destroy(&p.wq);
 	frq_destroy(&p.frq);
 	pthread_mutex_destroy(&p.band_lock);

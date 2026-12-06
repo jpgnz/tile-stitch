@@ -1,13 +1,15 @@
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{self, BufWriter, Seek, SeekFrom, Write};
+use std::path::Path;
 
-use flate2::read::ZlibDecoder;
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
 
+use crate::composite::BAND_HEIGHT;
+
 pub const TIFF_TILE: usize = 256;
+const _: () = assert!(BAND_HEIGHT == TIFF_TILE);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TiffCompression {
@@ -28,7 +30,7 @@ impl TiffCompression {
     }
 }
 
-/// Fast hash-table TIFF 6.0 LZW encoder (MSB-first, early-change).
+/// Fast hash-table TIFF 6.0 LZW encoder (MSB-first, early-change, libtiff LZWPostEncode-compatible).
 struct LzwEncoder {
     keys: [u32; 8192],
     codes: [u16; 8192],
@@ -127,6 +129,21 @@ impl LzwEncoder {
         }
 
         emit(&mut out, &mut bitbuf, &mut nbits, prefix, bits);
+
+        // Match libtiff LZWPostEncode: account for the decoder's pending table entry
+        // before choosing the bit width for EOI.
+        next_code += 1;
+        match next_code {
+            512 => bits = 10,
+            1024 => bits = 11,
+            2048 => bits = 12,
+            4094 => {
+                emit(&mut out, &mut bitbuf, &mut nbits, 256, 12);
+                bits = 9;
+            }
+            _ => {}
+        }
+
         emit(&mut out, &mut bitbuf, &mut nbits, 257, bits); // EOI
         if nbits > 0 {
             out.push((bitbuf << (8 - nbits)) as u8);
@@ -135,105 +152,22 @@ impl LzwEncoder {
     }
 }
 
-/// TIFF 6.0 MSB-first early-change LZW decoder (used only on rare RGB->RGBA mid-stream upgrade).
-fn tiff_lzw_decompress(src: &[u8], expected_len: usize) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(expected_len);
-    let mut bit_pos: usize = 0;
-    let total_bits = src.len() * 8;
+struct TileScratch {
+    raw: Vec<u8>,
+    lzw: Option<LzwEncoder>,
+    zlib: Option<(u32, Compress)>,
+    zstd: Option<(i32, zstd::bulk::Compressor<'static>)>,
+}
 
-    let read_code = |bit_pos: &mut usize, width: usize| -> Option<u16> {
-        if *bit_pos + width > total_bits {
-            return None;
-        }
-        let mut val: u32 = 0;
-        let mut rem = width;
-        while rem > 0 {
-            let byte_idx = *bit_pos >> 3;
-            let bit_off = *bit_pos & 7;
-            let take = rem.min(8 - bit_off);
-            let shift = 8 - bit_off - take;
-            let mask = ((1u32 << take) - 1) as u8;
-            let bits = (src[byte_idx] >> shift) & mask;
-            val = (val << take) | (bits as u32);
-            *bit_pos += take;
-            rem -= take;
-        }
-        Some(val as u16)
+thread_local! {
+    static TILE_SCRATCH: RefCell<TileScratch> = const {
+        RefCell::new(TileScratch {
+            raw: Vec::new(),
+            lzw: None,
+            zlib: None,
+            zstd: None,
+        })
     };
-
-    let mut prefix = [0u16; 4096];
-    let mut suffix = [0u8; 4096];
-    let mut stack = [0u8; 4096];
-
-    let mut bits = 9usize;
-    let mut next_code = 258u16;
-    let mut old_code: Option<u16> = None;
-
-    while let Some(code) = read_code(&mut bit_pos, bits) {
-        if code == 256 {
-            bits = 9;
-            next_code = 258;
-            old_code = None;
-            continue;
-        }
-        if code == 257 {
-            break;
-        }
-
-        let mut sp = 0usize;
-        let first_char: u8;
-        if let Some(prev) = old_code {
-            let mut cur = code;
-            if cur >= next_code {
-                if cur > next_code {
-                    return Err("Corrupt LZW stream".to_string());
-                }
-                // KwKwK case
-                let mut walk = prev;
-                while walk >= 256 {
-                    walk = prefix[walk as usize];
-                }
-                stack[sp] = walk as u8;
-                sp += 1;
-                cur = prev;
-            }
-            while cur >= 256 {
-                stack[sp] = suffix[cur as usize];
-                sp += 1;
-                cur = prefix[cur as usize];
-            }
-            first_char = cur as u8;
-            stack[sp] = first_char;
-            sp += 1;
-
-            if next_code < 4096 {
-                prefix[next_code as usize] = prev;
-                suffix[next_code as usize] = first_char;
-                next_code += 1;
-                match next_code {
-                    511 => bits = 10,
-                    1023 => bits = 11,
-                    2047 => bits = 12,
-                    _ => {}
-                }
-            }
-        } else {
-            if code >= 256 {
-                return Err("Invalid initial LZW code".to_string());
-            }
-            first_char = code as u8;
-            stack[sp] = first_char;
-            sp += 1;
-        }
-
-        while sp > 0 {
-            sp -= 1;
-            out.push(stack[sp]);
-        }
-        old_code = Some(code);
-    }
-
-    Ok(out)
 }
 
 fn compress_tile(
@@ -250,88 +184,102 @@ fn compress_tile(
     let cols = (width - tx_px).min(TIFF_TILE);
     let nrows = band_rows.min(TIFF_TILE);
 
-    let mut raw = vec![0u8; tilebytes];
-    for r in 0..nrows {
-        let s_off = (r * width + tx_px) * 4;
-        let src = &band_rgba[s_off..s_off + cols * 4];
-        let dst = &mut raw[r * rowbytes..r * rowbytes + cols * spp];
-        if spp == 4 {
-            dst.copy_from_slice(src);
-        } else {
-            for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
-                d[0] = s[0];
-                d[1] = s[1];
-                d[2] = s[2];
+    TILE_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let TileScratch {
+            raw: raw_buf,
+            lzw: lzw_slot,
+            zlib: zlib_slot,
+            zstd: zstd_slot,
+        } = &mut *sc;
+        if raw_buf.len() < tilebytes {
+            raw_buf.resize(tilebytes, 0);
+        }
+        let raw = &mut raw_buf[..tilebytes];
+        if cols < TIFF_TILE || nrows < TIFF_TILE {
+            raw.fill(0);
+        }
+
+        for r in 0..nrows {
+            let s_off = (r * width + tx_px) * 4;
+            let src = &band_rgba[s_off..s_off + cols * 4];
+            let dst = &mut raw[r * rowbytes..r * rowbytes + cols * spp];
+            if spp == 4 {
+                dst.copy_from_slice(src);
+            } else {
+                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+                    d[0] = s[0];
+                    d[1] = s[1];
+                    d[2] = s[2];
+                }
             }
         }
-    }
 
-    if compression == TiffCompression::None {
-        return Ok(raw);
-    }
+        if compression == TiffCompression::None {
+            return Ok(raw.to_vec());
+        }
 
-    // Horizontal differencing predictor (TIFF PREDICTOR = 2)
-    for r in 0..TIFF_TILE {
-        let row = &mut raw[r * rowbytes..(r + 1) * rowbytes];
-        for i in (spp..rowbytes).rev() {
-            row[i] = row[i].wrapping_sub(row[i - spp]);
-        }
-    }
-
-    match compression {
-        TiffCompression::None => unreachable!(),
-        TiffCompression::Lzw => {
-            let mut enc = LzwEncoder::new();
-            Ok(enc.compress(&raw))
-        }
-        TiffCompression::Deflate => {
-            let lvl = level.unwrap_or(6) as u32;
-            let mut enc = ZlibEncoder::new(Vec::with_capacity(tilebytes / 2), Compression::new(lvl));
-            enc.write_all(&raw)
-                .map_err(|e| format!("TIFF deflate error: {e}"))?;
-            enc.finish().map_err(|e| format!("TIFF deflate finish: {e}"))
-        }
-        TiffCompression::Zstd => {
-            let lvl = level.unwrap_or(9);
-            zstd::bulk::compress(&raw, lvl).map_err(|e| format!("TIFF zstd error: {e}"))
-        }
-    }
-}
-
-fn decompress_rgb_tile(
-    comp: &[u8],
-    compression: TiffCompression,
-) -> Result<Vec<u8>, String> {
-    let tilebytes = TIFF_TILE * TIFF_TILE * 3;
-    let mut raw = match compression {
-        TiffCompression::None => comp.to_vec(),
-        TiffCompression::Lzw => tiff_lzw_decompress(comp, tilebytes)?,
-        TiffCompression::Deflate => {
-            let mut dec = ZlibDecoder::new(comp);
-            let mut out = Vec::with_capacity(tilebytes);
-            dec.read_to_end(&mut out)
-                .map_err(|e| format!("TIFF deflate decode: {e}"))?;
-            out
-        }
-        TiffCompression::Zstd => {
-            zstd::bulk::decompress(comp, tilebytes).map_err(|e| format!("TIFF zstd decode: {e}"))?
-        }
-    };
-
-    if raw.len() < tilebytes {
-        raw.resize(tilebytes, 0);
-    }
-
-    if compression != TiffCompression::None {
-        let rowbytes = TIFF_TILE * 3;
+        // Horizontal differencing predictor (TIFF PREDICTOR = 2)
         for r in 0..TIFF_TILE {
             let row = &mut raw[r * rowbytes..(r + 1) * rowbytes];
-            for i in 3..rowbytes {
-                row[i] = row[i].wrapping_add(row[i - 3]);
+            for i in (spp..rowbytes).rev() {
+                row[i] = row[i].wrapping_sub(row[i - spp]);
             }
         }
-    }
-    Ok(raw)
+
+        match compression {
+            TiffCompression::None => unreachable!(),
+            TiffCompression::Lzw => {
+                let lzw = lzw_slot.get_or_insert_with(LzwEncoder::new);
+                Ok(lzw.compress(raw))
+            }
+            TiffCompression::Deflate => {
+                let lvl = level.unwrap_or(6) as u32;
+                let comp = match zlib_slot.as_mut() {
+                    Some((l, c)) if *l == lvl => {
+                        c.reset();
+                        c
+                    }
+                    _ => {
+                        *zlib_slot = Some((lvl, Compress::new(Compression::new(lvl), true)));
+                        &mut zlib_slot.as_mut().unwrap().1
+                    }
+                };
+                let mut out = vec![0u8; tilebytes / 2 + 1024];
+                let mut out_pos = 0usize;
+                loop {
+                    if out_pos == out.len() {
+                        out.resize(out.len() * 2, 0);
+                    }
+                    let in_pos = comp.total_in() as usize;
+                    let before = comp.total_out();
+                    let status = comp
+                        .compress(&raw[in_pos..], &mut out[out_pos..], FlushCompress::Finish)
+                        .map_err(|e| format!("TIFF deflate error: {e}"))?;
+                    out_pos += (comp.total_out() - before) as usize;
+                    if matches!(status, Status::StreamEnd) {
+                        break;
+                    }
+                }
+                out.truncate(out_pos);
+                Ok(out)
+            }
+            TiffCompression::Zstd => {
+                let lvl = level.unwrap_or(9);
+                let zc = match zstd_slot.as_mut() {
+                    Some((l, c)) if *l == lvl => c,
+                    _ => {
+                        let c = zstd::bulk::Compressor::new(lvl)
+                            .map_err(|e| format!("TIFF zstd init error: {e}"))?;
+                        *zstd_slot = Some((lvl, c));
+                        &mut zstd_slot.as_mut().unwrap().1
+                    }
+                };
+                zc.compress(raw)
+                    .map_err(|e| format!("TIFF zstd error: {e}"))
+            }
+        }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -339,16 +287,14 @@ struct IfdEntry {
     tag: u16,
     typ: u16,
     count: u64,
-    /// Inline value bytes (up to 4 for Classic TIFF, up to 8 for BigTIFF) or offset
     val: [u8; 8],
 }
 
 pub struct GeoTiffWriter {
     file: Option<BufWriter<File>>,
-    outfile: PathBuf,
     width: usize,
     height: usize,
-    pub spp: usize,
+    spp: usize,
     bigtiff: bool,
     compression: TiffCompression,
     level: Option<i32>,
@@ -361,7 +307,6 @@ pub struct GeoTiffWriter {
     tile_offsets: Vec<u64>,
     tile_counts: Vec<u64>,
     cursor: u64,
-    bands_written: usize,
 }
 
 impl GeoTiffWriter {
@@ -378,40 +323,46 @@ impl GeoTiffWriter {
         minx: f64,
         maxy: f64,
     ) -> Result<Self, String> {
-        let bigtiff = (width as u64) * (height as u64) * (spp as u64) >= 4_000_000_000;
-        let f = File::create(outfile).map_err(|e| format!("TIF failure (open {}): {e}", outfile.display()))?;
+        let ntx = width.div_ceil(TIFF_TILE);
+        let nty = height.div_ceil(TIFF_TILE);
+        let total_tiles = ntx * nty;
+
+        // Conservative on-disk upper bound including tile padding, worst-case codec expansion, and IFD metadata
+        let tile_bytes = (TIFF_TILE * TIFF_TILE * spp) as u64;
+        let worst_tile_data = (total_tiles as u64)
+            .saturating_mul(tile_bytes)
+            .saturating_mul(3)
+            / 2;
+        let worst_total = worst_tile_data
+            .saturating_add((total_tiles as u64).saturating_mul(16))
+            .saturating_add(64 * 1024);
+        let bigtiff = worst_total >= u32::MAX as u64;
+
+        let f = File::create(outfile)
+            .map_err(|e| format!("TIF failure (open {}): {e}", outfile.display()))?;
         let mut bw = BufWriter::with_capacity(256 * 1024, f);
 
-        let cursor: u64;
-        if bigtiff {
-            // BigTIFF little-endian header: "II", 43, offset_size=8, reserved=0, ifd_offset=0 (patched later)
+        let cursor: u64 = if bigtiff {
             let mut hdr = [0u8; 16];
             hdr[0] = b'I';
             hdr[1] = b'I';
             hdr[2..4].copy_from_slice(&43u16.to_le_bytes());
             hdr[4..6].copy_from_slice(&8u16.to_le_bytes());
-            hdr[6..8].copy_from_slice(&0u16.to_le_bytes());
-            hdr[8..16].copy_from_slice(&0u64.to_le_bytes());
-            bw.write_all(&hdr).map_err(|e| format!("TIFF header write: {e}"))?;
-            cursor = 16;
+            bw.write_all(&hdr)
+                .map_err(|e| format!("TIFF header write: {e}"))?;
+            16
         } else {
-            // Classic TIFF little-endian header: "II", 42, ifd_offset=0 (patched later)
             let mut hdr = [0u8; 8];
             hdr[0] = b'I';
             hdr[1] = b'I';
             hdr[2..4].copy_from_slice(&42u16.to_le_bytes());
-            hdr[4..8].copy_from_slice(&0u32.to_le_bytes());
-            bw.write_all(&hdr).map_err(|e| format!("TIFF header write: {e}"))?;
-            cursor = 8;
-        }
-
-        let ntx = width.div_ceil(TIFF_TILE);
-        let nty = height.div_ceil(TIFF_TILE);
-        let total_tiles = ntx * nty;
+            bw.write_all(&hdr)
+                .map_err(|e| format!("TIFF header write: {e}"))?;
+            8
+        };
 
         Ok(Self {
             file: Some(bw),
-            outfile: outfile.to_path_buf(),
             width,
             height,
             spp,
@@ -427,7 +378,6 @@ impl GeoTiffWriter {
             tile_offsets: vec![0u64; total_tiles],
             tile_counts: vec![0u64; total_tiles],
             cursor,
-            bands_written: 0,
         })
     }
 
@@ -458,10 +408,10 @@ impl GeoTiffWriter {
             let tid = base_tid + i;
             self.tile_offsets[tid] = self.cursor;
             self.tile_counts[tid] = comp.len() as u64;
-            bw.write_all(&comp).map_err(|e| format!("TIFF tile write: {e}"))?;
+            bw.write_all(&comp)
+                .map_err(|e| format!("TIFF tile write: {e}"))?;
             self.cursor += comp.len() as u64;
         }
-        self.bands_written += 1;
         Ok(())
     }
 
@@ -469,17 +419,19 @@ impl GeoTiffWriter {
         let Some(mut bw) = self.file.take() else {
             return Ok(());
         };
+        self.write_ifd(&mut bw)
+            .map_err(|e| format!("TIFF finalize error: {e}"))
+    }
 
-        // Align cursor to 8 bytes before out-of-line tag payloads
+    fn write_ifd(&mut self, bw: &mut BufWriter<File>) -> io::Result<()> {
         let pad = ((8 - (self.cursor & 7)) & 7) as usize;
         if pad > 0 {
-            bw.write_all(&[0u8; 8][..pad]).map_err(|e| format!("TIFF pad: {e}"))?;
+            bw.write_all(&[0u8; 8][..pad])?;
             self.cursor += pad as u64;
         }
 
         let bigtiff = self.bigtiff;
         let inline_max: usize = if bigtiff { 8 } else { 4 };
-
         let mut entries: Vec<IfdEntry> = Vec::with_capacity(20);
 
         let mut add_entry = |bw: &mut BufWriter<File>,
@@ -503,57 +455,42 @@ impl GeoTiffWriter {
                 if bigtiff {
                     val.copy_from_slice(&off.to_le_bytes());
                 } else {
-                    val[..4].copy_from_slice(&(off as u32).to_le_bytes());
+                    let off32 = u32::try_from(off).map_err(|_| {
+                        io::Error::other("Classic TIFF offset overflow (> 4 GiB)")
+                    })?;
+                    val[..4].copy_from_slice(&off32.to_le_bytes());
                 }
             }
             entries.push(IfdEntry { tag, typ, count, val });
             Ok(())
         };
 
-        // TIFF field types: SHORT=3, LONG=4, ASCII=2, DOUBLE=12, LONG8=16
         const TYPE_ASCII: u16 = 2;
         const TYPE_SHORT: u16 = 3;
         const TYPE_LONG: u16 = 4;
         const TYPE_DOUBLE: u16 = 12;
         const TYPE_LONG8: u16 = 16;
 
-        // 256 ImageWidth
-        add_entry(&mut bw, &mut self.cursor, 256, TYPE_LONG, 1, &(self.width as u32).to_le_bytes())
-            .map_err(|e| format!("TIFF tag: {e}"))?;
-        // 257 ImageLength
-        add_entry(&mut bw, &mut self.cursor, 257, TYPE_LONG, 1, &(self.height as u32).to_le_bytes())
-            .map_err(|e| format!("TIFF tag: {e}"))?;
-        // 258 BitsPerSample
+        add_entry(bw, &mut self.cursor, 256, TYPE_LONG, 1, &(self.width as u32).to_le_bytes())?;
+        add_entry(bw, &mut self.cursor, 257, TYPE_LONG, 1, &(self.height as u32).to_le_bytes())?;
+
         let mut bps = Vec::with_capacity(self.spp * 2);
         for _ in 0..self.spp {
             bps.extend_from_slice(&8u16.to_le_bytes());
         }
-        add_entry(&mut bw, &mut self.cursor, 258, TYPE_SHORT, self.spp as u64, &bps)
-            .map_err(|e| format!("TIFF tag: {e}"))?;
-        // 259 Compression
-        add_entry(&mut bw, &mut self.cursor, 259, TYPE_SHORT, 1, &self.compression.tag_value().to_le_bytes())
-            .map_err(|e| format!("TIFF tag: {e}"))?;
-        // 262 PhotometricInterpretation = RGB (2)
-        add_entry(&mut bw, &mut self.cursor, 262, TYPE_SHORT, 1, &2u16.to_le_bytes())
-            .map_err(|e| format!("TIFF tag: {e}"))?;
-        // 277 SamplesPerPixel
-        add_entry(&mut bw, &mut self.cursor, 277, TYPE_SHORT, 1, &(self.spp as u16).to_le_bytes())
-            .map_err(|e| format!("TIFF tag: {e}"))?;
-        // 284 PlanarConfiguration = Chunky (1)
-        add_entry(&mut bw, &mut self.cursor, 284, TYPE_SHORT, 1, &1u16.to_le_bytes())
-            .map_err(|e| format!("TIFF tag: {e}"))?;
-        // 317 Predictor = 2 (Horizontal differencing) if compressed
-        if self.compression != TiffCompression::None {
-            add_entry(&mut bw, &mut self.cursor, 317, TYPE_SHORT, 1, &2u16.to_le_bytes())
-                .map_err(|e| format!("TIFF tag: {e}"))?;
-        }
-        // 322 TileWidth, 323 TileLength
-        add_entry(&mut bw, &mut self.cursor, 322, TYPE_LONG, 1, &(TIFF_TILE as u32).to_le_bytes())
-            .map_err(|e| format!("TIFF tag: {e}"))?;
-        add_entry(&mut bw, &mut self.cursor, 323, TYPE_LONG, 1, &(TIFF_TILE as u32).to_le_bytes())
-            .map_err(|e| format!("TIFF tag: {e}"))?;
+        add_entry(bw, &mut self.cursor, 258, TYPE_SHORT, self.spp as u64, &bps)?;
+        add_entry(bw, &mut self.cursor, 259, TYPE_SHORT, 1, &self.compression.tag_value().to_le_bytes())?;
+        add_entry(bw, &mut self.cursor, 262, TYPE_SHORT, 1, &2u16.to_le_bytes())?;
+        add_entry(bw, &mut self.cursor, 277, TYPE_SHORT, 1, &(self.spp as u16).to_le_bytes())?;
+        add_entry(bw, &mut self.cursor, 284, TYPE_SHORT, 1, &1u16.to_le_bytes())?;
 
-        // 324 TileOffsets & 325 TileByteCounts
+        if self.compression != TiffCompression::None {
+            add_entry(bw, &mut self.cursor, 317, TYPE_SHORT, 1, &2u16.to_le_bytes())?;
+        }
+
+        add_entry(bw, &mut self.cursor, 322, TYPE_LONG, 1, &(TIFF_TILE as u32).to_le_bytes())?;
+        add_entry(bw, &mut self.cursor, 323, TYPE_LONG, 1, &(TIFF_TILE as u32).to_le_bytes())?;
+
         let ntiles = (self.ntx * self.nty) as u64;
         if bigtiff {
             let mut offs = Vec::with_capacity(self.tile_offsets.len() * 8);
@@ -564,181 +501,97 @@ impl GeoTiffWriter {
             for &c in &self.tile_counts {
                 cnts.extend_from_slice(&c.to_le_bytes());
             }
-            add_entry(&mut bw, &mut self.cursor, 324, TYPE_LONG8, ntiles, &offs)
-                .map_err(|e| format!("TIFF tag: {e}"))?;
-            add_entry(&mut bw, &mut self.cursor, 325, TYPE_LONG8, ntiles, &cnts)
-                .map_err(|e| format!("TIFF tag: {e}"))?;
+            add_entry(bw, &mut self.cursor, 324, TYPE_LONG8, ntiles, &offs)?;
+            add_entry(bw, &mut self.cursor, 325, TYPE_LONG8, ntiles, &cnts)?;
         } else {
             let mut offs = Vec::with_capacity(self.tile_offsets.len() * 4);
             for &o in &self.tile_offsets {
-                offs.extend_from_slice(&(o as u32).to_le_bytes());
+                let o32 = u32::try_from(o)
+                    .map_err(|_| io::Error::other("Classic TIFF tile offset overflow (> 4 GiB)"))?;
+                offs.extend_from_slice(&o32.to_le_bytes());
             }
             let mut cnts = Vec::with_capacity(self.tile_counts.len() * 4);
             for &c in &self.tile_counts {
-                cnts.extend_from_slice(&(c as u32).to_le_bytes());
+                let c32 = u32::try_from(c)
+                    .map_err(|_| io::Error::other("Classic TIFF tile count overflow (> 4 GiB)"))?;
+                cnts.extend_from_slice(&c32.to_le_bytes());
             }
-            add_entry(&mut bw, &mut self.cursor, 324, TYPE_LONG, ntiles, &offs)
-                .map_err(|e| format!("TIFF tag: {e}"))?;
-            add_entry(&mut bw, &mut self.cursor, 325, TYPE_LONG, ntiles, &cnts)
-                .map_err(|e| format!("TIFF tag: {e}"))?;
+            add_entry(bw, &mut self.cursor, 324, TYPE_LONG, ntiles, &offs)?;
+            add_entry(bw, &mut self.cursor, 325, TYPE_LONG, ntiles, &cnts)?;
         }
 
-        // 338 ExtraSamples = EXTRASAMPLE_UNASSALPHA (2) when RGBA
         if self.spp == 4 {
-            add_entry(&mut bw, &mut self.cursor, 338, TYPE_SHORT, 1, &2u16.to_le_bytes())
-                .map_err(|e| format!("TIFF tag: {e}"))?;
+            add_entry(bw, &mut self.cursor, 338, TYPE_SHORT, 1, &2u16.to_le_bytes())?;
         }
 
-        // 33550 ModelPixelScaleTag: [px, py, 0.0]
         let mut pixscale = [0u8; 24];
         pixscale[0..8].copy_from_slice(&self.px.to_le_bytes());
         pixscale[8..16].copy_from_slice(&self.py.to_le_bytes());
-        pixscale[16..24].copy_from_slice(&0.0f64.to_le_bytes());
-        add_entry(&mut bw, &mut self.cursor, 33550, TYPE_DOUBLE, 3, &pixscale)
-            .map_err(|e| format!("TIFF tag: {e}"))?;
+        add_entry(bw, &mut self.cursor, 33550, TYPE_DOUBLE, 3, &pixscale)?;
 
-        // 33922 ModelTiepointTag: [0, 0, 0, minx, maxy, 0]
         let mut tiepoints = [0u8; 48];
         tiepoints[24..32].copy_from_slice(&self.minx.to_le_bytes());
         tiepoints[32..40].copy_from_slice(&self.maxy.to_le_bytes());
-        add_entry(&mut bw, &mut self.cursor, 33922, TYPE_DOUBLE, 6, &tiepoints)
-            .map_err(|e| format!("TIFF tag: {e}"))?;
+        add_entry(bw, &mut self.cursor, 33922, TYPE_DOUBLE, 6, &tiepoints)?;
 
-        // 34735 GeoKeyDirectoryTag (GeoKeys MUST be sorted ascending by KeyID)
         let ascii_params = b"WGS 84 / Pseudo-Mercator|WGS 84|\0";
         let geokeys: [u16; 32] = [
-            1, 1, 0, 7, // version 1.1.0, 7 keys
-            1024, 0, 1, 1, // GTModelTypeGeoKey = ModelTypeProjected
-            1025, 0, 1, 1, // GTRasterTypeGeoKey = RasterPixelIsArea
-            1026, 34737, 25, 0, // GTCitationGeoKey = "WGS 84 / Pseudo-Mercator|"
-            2049, 34737, 7, 25, // GeogCitationGeoKey = "WGS 84|"
-            2052, 0, 1, 9001, // GeogLinearUnitsGeoKey = Linear_Meter
-            2054, 0, 1, 9102, // GeogAngularUnitsGeoKey = Angular_Degree
-            3072, 0, 1, 3857, // ProjectedCSTypeGeoKey = EPSG:3857
+            1, 1, 0, 7,
+            1024, 0, 1, 1,
+            1025, 0, 1, 1,
+            1026, 34737, 25, 0,
+            2049, 34737, 7, 25,
+            2052, 0, 1, 9001,
+            2054, 0, 1, 9102,
+            3072, 0, 1, 3857,
         ];
         let mut gk_bytes = Vec::with_capacity(geokeys.len() * 2);
         for &v in &geokeys {
             gk_bytes.extend_from_slice(&v.to_le_bytes());
         }
-        add_entry(&mut bw, &mut self.cursor, 34735, TYPE_SHORT, geokeys.len() as u64, &gk_bytes)
-            .map_err(|e| format!("TIFF tag: {e}"))?;
+        add_entry(bw, &mut self.cursor, 34735, TYPE_SHORT, geokeys.len() as u64, &gk_bytes)?;
+        add_entry(bw, &mut self.cursor, 34737, TYPE_ASCII, ascii_params.len() as u64, ascii_params)?;
 
-        // 34737 GeoAsciiParamsTag
-        add_entry(&mut bw, &mut self.cursor, 34737, TYPE_ASCII, ascii_params.len() as u64, ascii_params)
-            .map_err(|e| format!("TIFF tag: {e}"))?;
-
-        // Ensure IFD starts on even (or 8-byte) boundary
         let ifd_pad = ((8 - (self.cursor & 7)) & 7) as usize;
         if ifd_pad > 0 {
-            bw.write_all(&[0u8; 8][..ifd_pad]).map_err(|e| format!("TIFF pad: {e}"))?;
+            bw.write_all(&[0u8; 8][..ifd_pad])?;
             self.cursor += ifd_pad as u64;
         }
         let ifd_offset = self.cursor;
 
-        // Sort entries strictly ascending by tag ID (already sorted, defensive)
-        entries.sort_by_key(|e| e.tag);
-
         if bigtiff {
-            bw.write_all(&(entries.len() as u64).to_le_bytes())
-                .map_err(|e| format!("TIFF IFD: {e}"))?;
+            bw.write_all(&(entries.len() as u64).to_le_bytes())?;
             for e in &entries {
-                bw.write_all(&e.tag.to_le_bytes()).map_err(|e| format!("TIFF IFD: {e}"))?;
-                bw.write_all(&e.typ.to_le_bytes()).map_err(|e| format!("TIFF IFD: {e}"))?;
-                bw.write_all(&e.count.to_le_bytes()).map_err(|e| format!("TIFF IFD: {e}"))?;
-                bw.write_all(&e.val).map_err(|e| format!("TIFF IFD: {e}"))?;
+                bw.write_all(&e.tag.to_le_bytes())?;
+                bw.write_all(&e.typ.to_le_bytes())?;
+                bw.write_all(&e.count.to_le_bytes())?;
+                bw.write_all(&e.val)?;
             }
-            bw.write_all(&0u64.to_le_bytes()).map_err(|e| format!("TIFF IFD: {e}"))?;
+            bw.write_all(&0u64.to_le_bytes())?;
         } else {
-            bw.write_all(&(entries.len() as u16).to_le_bytes())
-                .map_err(|e| format!("TIFF IFD: {e}"))?;
+            let ifd32 = u32::try_from(ifd_offset)
+                .map_err(|_| io::Error::other("Classic TIFF IFD offset overflow (> 4 GiB)"))?;
+            bw.write_all(&(entries.len() as u16).to_le_bytes())?;
             for e in &entries {
-                bw.write_all(&e.tag.to_le_bytes()).map_err(|e| format!("TIFF IFD: {e}"))?;
-                bw.write_all(&e.typ.to_le_bytes()).map_err(|e| format!("TIFF IFD: {e}"))?;
-                bw.write_all(&(e.count as u32).to_le_bytes()).map_err(|e| format!("TIFF IFD: {e}"))?;
-                bw.write_all(&e.val[..4]).map_err(|e| format!("TIFF IFD: {e}"))?;
+                bw.write_all(&e.tag.to_le_bytes())?;
+                bw.write_all(&e.typ.to_le_bytes())?;
+                bw.write_all(&(e.count as u32).to_le_bytes())?;
+                bw.write_all(&e.val[..4])?;
             }
-            bw.write_all(&0u32.to_le_bytes()).map_err(|e| format!("TIFF IFD: {e}"))?;
+            bw.write_all(&0u32.to_le_bytes())?;
+            bw.flush()?;
+            let file = bw.get_mut();
+            file.seek(SeekFrom::Start(4))?;
+            file.write_all(&ifd32.to_le_bytes())?;
+            file.flush()?;
+            return Ok(());
         }
 
-        let mut file = bw.into_inner().map_err(|e| format!("TIFF flush: {e}"))?;
-        if bigtiff {
-            file.seek(SeekFrom::Start(8)).map_err(|e| format!("TIFF seek: {e}"))?;
-            file.write_all(&ifd_offset.to_le_bytes()).map_err(|e| format!("TIFF patch: {e}"))?;
-        } else {
-            file.seek(SeekFrom::Start(4)).map_err(|e| format!("TIFF seek: {e}"))?;
-            file.write_all(&(ifd_offset as u32).to_le_bytes()).map_err(|e| format!("TIFF patch: {e}"))?;
-        }
-        file.flush().map_err(|e| format!("TIFF flush: {e}"))?;
-        Ok(())
-    }
-
-    /// Rare-case lossless upgrade: band 0 was opaque (RGB), later band has transparency -> RGBA
-    pub fn upgrade_to_rgba(&mut self, pool: &rayon::ThreadPool) -> Result<(), String> {
-        let prev_bands = self.bands_written;
-        let old_offsets = self.tile_offsets.clone();
-        let old_counts = self.tile_counts.clone();
-        let outfile = self.outfile.clone();
-        let compression = self.compression;
-        let ntx = self.ntx;
-
-        // Flush and close current partial RGB file
-        if let Some(mut bw) = self.file.take() {
-            bw.flush().map_err(|e| format!("TIFF flush: {e}"))?;
-        }
-
-        let tmp = PathBuf::from(format!("{}.{}.rgb.tmp", outfile.display(), std::process::id()));
-        fs::rename(&outfile, &tmp).map_err(|e| format!("TIFF rename: {e}"))?;
-
-        let mut new_writer = Self::start(
-            &outfile,
-            self.width,
-            self.height,
-            4,
-            self.compression,
-            self.level,
-            self.px,
-            self.py,
-            self.minx,
-            self.maxy,
-        )?;
-
-        let upgrade_res = (|| -> Result<(), String> {
-            let mut old_f = File::open(&tmp).map_err(|e| format!("open tmp tiff: {e}"))?;
-            let mut band_rgba = vec![0u8; self.width * TIFF_TILE * 4];
-            for bi in 0..prev_bands {
-                let y_start = bi * TIFF_TILE;
-                let rows = (self.height - y_start).min(TIFF_TILE);
-                band_rgba[..self.width * rows * 4].fill(0);
-                for tx in 0..ntx {
-                    let tid = bi * ntx + tx;
-                    let off = old_offsets[tid];
-                    let cnt = old_counts[tid] as usize;
-                    let mut comp = vec![0u8; cnt];
-                    old_f.seek(SeekFrom::Start(off)).map_err(|e| format!("seek tmp tiff: {e}"))?;
-                    old_f.read_exact(&mut comp).map_err(|e| format!("read tmp tiff: {e}"))?;
-                    let rgb = decompress_rgb_tile(&comp, compression)?;
-                    let tx_px = tx * TIFF_TILE;
-                    let cols = (self.width - tx_px).min(TIFF_TILE);
-                    for r in 0..rows {
-                        let s = &rgb[r * TIFF_TILE * 3..r * TIFF_TILE * 3 + cols * 3];
-                        let d_off = (r * self.width + tx_px) * 4;
-                        let d = &mut band_rgba[d_off..d_off + cols * 4];
-                        for (sp, dp) in s.chunks_exact(3).zip(d.chunks_exact_mut(4)) {
-                            dp[0] = sp[0];
-                            dp[1] = sp[1];
-                            dp[2] = sp[2];
-                            dp[3] = 255;
-                        }
-                    }
-                }
-                new_writer.write_band(pool, &band_rgba, bi, rows)?;
-            }
-            Ok(())
-        })();
-
-        let _ = fs::remove_file(&tmp);
-        upgrade_res?;
-        *self = new_writer;
+        bw.flush()?;
+        let file = bw.get_mut();
+        file.seek(SeekFrom::Start(8))?;
+        file.write_all(&ifd_offset.to_le_bytes())?;
+        file.flush()?;
         Ok(())
     }
 }

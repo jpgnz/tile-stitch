@@ -1,5 +1,2 @@
-/stitch
 /c/stitch
-/c/*.o
 /rust/target/
-*.tmp

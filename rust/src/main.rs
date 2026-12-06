@@ -57,6 +57,16 @@ fn parse_ranged(name: &str, val: &str, min: u32, max: u32) -> u32 {
     v
 }
 
+fn parse_f64(name: &str, val: &str) -> f64 {
+    match val.parse::<f64>() {
+        Ok(v) if v.is_finite() => v,
+        _ => {
+            eprintln!("Invalid {name}: {val}");
+            process::exit(1);
+        }
+    }
+}
+
 fn clamp_world(v: f64, n: f64) -> u64 {
     if !(v >= 0.0) {
         return 0;
@@ -119,7 +129,10 @@ fn write_worldfile(outfile: &Path, outfmt: OutFormat, px: f64, py: f64, minx: f6
         process::exit(1);
     });
     for v in vals {
-        let _ = writeln!(f, "{v:24.10}");
+        if let Err(e) = writeln!(f, "{v:24.10}") {
+            eprintln!("Failed to write World File `{wf_path}': {e}");
+            process::exit(1);
+        }
     }
     eprintln!("World file written to '{wf_path}'.");
 }
@@ -220,7 +233,6 @@ fn main() {
             continue;
         }
 
-        // Short options (supports clustered flags like -cw and attached values like -s512)
         let bytes = arg.as_bytes();
         let mut j = 1;
         while j < bytes.len() {
@@ -275,10 +287,10 @@ fn main() {
         process::exit(1);
     }
 
-    let mut minlat: f64 = positional[0].parse().unwrap_or(0.0);
-    let mut minlon: f64 = positional[1].parse().unwrap_or(0.0);
-    let mut maxlat: f64 = positional[2].parse().unwrap_or(0.0);
-    let mut maxlon: f64 = positional[3].parse().unwrap_or(0.0);
+    let mut minlat = parse_f64("latitude", &positional[0]);
+    let mut minlon = parse_f64("longitude", &positional[1]);
+    let mut maxlat = if centered { 0.0 } else { parse_f64("maxlat", &positional[2]) };
+    let mut maxlon = if centered { 0.0 } else { parse_f64("maxlon", &positional[3]) };
     let zoom: i32 = positional[4].parse().unwrap_or(-1);
 
     if !(0..=MAX_ZOOM).contains(&zoom) {
@@ -380,23 +392,6 @@ fn main() {
         (x1, y1, x2, y2)
     };
 
-    let tx1 = (x1 >> shift) as u32;
-    let ty1 = (y1 >> shift) as u32;
-    let tx2 = (x2 >> shift) as u32;
-    let ty2 = (y2 >> shift) as u32;
-
-    let (minx, miny) = projectlatlon(minlat, minlon);
-    let (maxx, maxy) = projectlatlon(maxlat, maxlon);
-
-    eprintln!("==Geodetic Bounds  (EPSG:4326): {minlat},{minlon} to {maxlat},{maxlon}");
-    eprintln!("==Projected Bounds (EPSG:3857): {miny},{minx} to {maxy},{maxx}");
-    eprintln!("==Zoom Level: {zoom}");
-    eprintln!("==Upper Left Tile: x:{tx1} y:{ty1}");
-    eprintln!("==Lower Right Tile: x:{tx2} y:{ty2}");
-
-    let xa = (((x1 >> pshift) & 0xFF) * (tilesize as u64) / 256) as isize;
-    let ya = (((y1 >> pshift) & 0xFF) * (tilesize as u64) / 256) as isize;
-
     if x2 < x1 || y2 < y1 {
         eprintln!("Empty area: check that the bounding box is minlat minlon maxlat maxlon");
         process::exit(1);
@@ -411,23 +406,45 @@ fn main() {
     }
     let width = (dx_px * (tilesize as u64) / 256) as usize;
     let height = (dy_px * (tilesize as u64) / 256) as usize;
-    eprintln!("==Raster Size: {width}x{height}");
     if width == 0 || height == 0 {
         eprintln!("Empty area: check that the bounding box is minlat minlon maxlat maxlon");
         process::exit(1);
     }
 
+    let xa = (((x1 >> pshift) & 0xFF) * (tilesize as u64) / 256) as usize;
+    let ya = (((y1 >> pshift) & 0xFF) * (tilesize as u64) / 256) as usize;
+
+    // Derive exact contributing tile range from the half-open pixel rectangle [0, width) x [0, height)
+    let tx1 = (x1 >> shift) as u32;
+    let ty1 = (y1 >> shift) as u32;
+    let ntx = ((xa + width - 1) / (tilesize as usize) + 1) as u32;
+    let nty = ((ya + height - 1) / (tilesize as usize) + 1) as u32;
+    let tx2 = tx1 + ntx - 1;
+    let ty2 = ty1 + nty - 1;
+
+    let (minx, miny) = projectlatlon(minlat, minlon);
+    let (maxx, maxy) = projectlatlon(maxlat, maxlon);
+
+    eprintln!("==Geodetic Bounds  (EPSG:4326): {minlat},{minlon} to {maxlat},{maxlon}");
+    eprintln!("==Projected Bounds (EPSG:3857): {miny},{minx} to {maxy},{maxx}");
+    eprintln!("==Zoom Level: {zoom}");
+    eprintln!("==Upper Left Tile: x:{tx1} y:{ty1}");
+    eprintln!("==Lower Right Tile: x:{tx2} y:{ty2}");
+    eprintln!("==Raster Size: {width}x{height}");
+
     let px = (maxx - minx) / (width as f64);
     let py = (maxy - miny).abs() / (height as f64);
     eprintln!("==Pixel Size: x:{px} y:{py}");
 
-    let threads = if threads == 0 {
+    let total_tiles = (ntx as u64) * (nty as u64) * (templates.len() as u64);
+    let requested_threads = if threads == 0 {
         std::thread::available_parallelism()
             .map_or(1, |n| n.get())
             .clamp(1, 256)
     } else {
         threads as usize
     };
+    let effective_threads = requested_threads.min(total_tiles.max(1) as usize).max(1);
 
     let cfg = Config {
         width,
@@ -436,10 +453,10 @@ fn main() {
         zoom,
         tx1,
         ty1,
-        ntx: tx2 - tx1 + 1,
-        nty: ty2 - ty1 + 1,
-        xa,
-        ya,
+        ntx,
+        nty,
+        xa: xa as isize,
+        ya: ya as isize,
         templates,
         cache_dir,
         outfmt,
@@ -452,7 +469,7 @@ fn main() {
         minx,
         maxy,
         parallel: parallel as usize,
-        threads,
+        threads: effective_threads,
         retries,
         retry_delay,
         socks5_hostname,

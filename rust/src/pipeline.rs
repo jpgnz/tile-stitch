@@ -1,17 +1,18 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use tokio::sync::{mpsc, watch, Notify, Semaphore};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::cache::{cache_load, cache_path_for, cache_store, MAX_TILE_BYTES};
 use crate::composite::{composite_into_bands, Band, BAND_HEIGHT};
 use crate::decode::{decode_tile, DecodedTile};
 use crate::geotiff_writer::{GeoTiffWriter, TiffCompression};
 use crate::png_writer::PngWriter;
-use crate::template::{xorshift64, UrlTemplate};
+use crate::template::UrlTemplate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutFormat {
@@ -59,17 +60,19 @@ struct Shared {
     cfg: Config,
     nbands: usize,
     window_size: usize,
+    track_opacity: bool,
+    expected_tiles: Vec<i32>,
     bands: Vec<Band>,
     band_mu: Mutex<(usize, usize)>, // (next_write_band, window_tail_band)
     band_ready_cv: Condvar,
     window_tx: watch::Sender<(usize, usize)>,
     done_tiles: AtomicI64,
     total_tiles: i64,
-    log_mu: Mutex<Instant>,
+    start_time: Instant,
+    last_log_ms: AtomicU64,
+    log_mu: Mutex<()>,
     fatal: AtomicBool,
     fatal_msg: Mutex<Option<String>>,
-    pending_decode: AtomicUsize,
-    decode_avail: Notify,
     final_spp: AtomicUsize,
 }
 
@@ -84,20 +87,28 @@ impl Shared {
         let cur = *self.band_mu.lock().unwrap();
         self.band_ready_cv.notify_all();
         let _ = self.window_tx.send(cur);
-        self.decode_avail.notify_waiters();
     }
 
+    #[inline]
     fn is_fatal(&self) -> bool {
         self.fatal.load(Ordering::Acquire)
     }
 
-    fn report_progress(&self, url: &str, note: &str) {
+    fn report_progress<F: FnOnce() -> String>(&self, make_url: F, note: &str) {
         let done = self.done_tiles.fetch_add(1, Ordering::Relaxed) + 1;
         let is_last = done >= self.total_tiles;
-        let now = Instant::now();
-        let mut last = self.log_mu.lock().unwrap();
-        if is_last || now.duration_since(*last) >= Duration::from_millis(100) {
-            *last = now;
+        let now_ms = self.start_time.elapsed().as_millis() as u64;
+        if !is_last {
+            let prev = self.last_log_ms.load(Ordering::Relaxed);
+            if prev != 0 && now_ms.saturating_sub(prev) < 100 {
+                return;
+            }
+        }
+        let _g = self.log_mu.lock().unwrap();
+        let prev = self.last_log_ms.load(Ordering::Relaxed);
+        if is_last || prev == 0 || now_ms.saturating_sub(prev) >= 100 {
+            self.last_log_ms.store(now_ms.max(1), Ordering::Relaxed);
+            let url = make_url();
             eprintln!(
                 "{:0.2}%: {}{}",
                 100.0 * (done as f64) / (self.total_tiles as f64),
@@ -107,17 +118,6 @@ impl Shared {
         }
     }
 
-    fn band_expected_tiles(&self, band_idx: usize) -> i32 {
-        let y_start = band_idx * BAND_HEIGHT;
-        let y_end = (y_start + BAND_HEIGHT).min(self.cfg.height);
-        let ya = self.cfg.ya as usize;
-        let ts = self.cfg.tilesize;
-        let ty_first_off = (y_start + ya) / ts;
-        let ty_last_off = ((y_end - 1 + ya) / ts).min(self.cfg.nty as usize - 1);
-        let nrows_tiles = ty_last_off.saturating_sub(ty_first_off) + 1;
-        (self.cfg.ntx as usize * nrows_tiles * self.cfg.templates.len()) as i32
-    }
-
     fn tile_band_range(&self, ty: u32) -> Option<(usize, usize)> {
         let yoff = ((ty - self.cfg.ty1) as isize) * (self.cfg.tilesize as isize) - self.cfg.ya;
         let y0 = yoff.max(0) as usize;
@@ -125,9 +125,7 @@ impl Shared {
         if y1 <= y0 as isize {
             return None;
         }
-        let b0 = y0 / BAND_HEIGHT;
-        let b1 = ((y1 as usize) - 1) / BAND_HEIGHT;
-        Some((b0, b1))
+        Some((y0 / BAND_HEIGHT, ((y1 as usize) - 1) / BAND_HEIGHT))
     }
 
     fn mark_tile_complete(&self, ty: u32, missing_on_layer0: bool) {
@@ -135,7 +133,7 @@ impl Shared {
             let mut notify = false;
             for bi in b0..=b1 {
                 let band = &self.bands[bi % self.window_size];
-                if missing_on_layer0 {
+                if missing_on_layer0 && self.track_opacity {
                     band.has_alpha.store(true, Ordering::Relaxed);
                 }
                 if band.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
@@ -152,24 +150,6 @@ impl Shared {
 
 thread_local! {
     static SCRATCH_TILE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static WORKER_RNG: RefCell<u64> = RefCell::new(0);
-}
-
-fn expand_url_tl(tpl: &UrlTemplate, zoom: i32, tx: u32, ty: u32) -> String {
-    WORKER_RNG.with(|cell| {
-        let mut r = cell.borrow_mut();
-        if *r == 0 {
-            let tid = std::thread::current().id();
-            let mut h: u64 = 0x9E3779B97F4A7C15 ^ (std::process::id() as u64);
-            for b in format!("{tid:?}").bytes() {
-                h ^= b as u64;
-                h = h.wrapping_mul(1099511628211);
-            }
-            *r = if h == 0 { 1 } else { h };
-        }
-        let _ = xorshift64(&mut r);
-        tpl.expand(zoom, tx, ty, &mut r)
-    })
 }
 
 fn decode_and_composite(
@@ -201,17 +181,22 @@ fn decode_and_composite(
                 }
                 let xoff = ((tx - shared.cfg.tx1) as isize) * (ts as isize) - shared.cfg.xa;
                 let yoff = ((ty - shared.cfg.ty1) as isize) * (ts as isize) - shared.cfg.ya;
-                composite_into_bands(
-                    &shared.bands,
-                    shared.cfg.width,
-                    shared.cfg.height,
-                    ts,
-                    tile,
-                    xoff,
-                    yoff,
-                    layer,
-                    has_alpha_chan,
-                );
+                // Safety: Coordinator guarantees overlapping bands are live in the window,
+                // and layers for a given (tx, ty) are strictly serialized.
+                unsafe {
+                    composite_into_bands(
+                        &shared.bands,
+                        shared.cfg.width,
+                        shared.cfg.height,
+                        ts,
+                        tile,
+                        xoff,
+                        yoff,
+                        layer,
+                        has_alpha_chan,
+                        shared.track_opacity,
+                    );
+                }
                 Ok(false)
             }
             Ok(DecodedTile::Unrecognized) => Ok(true),
@@ -234,7 +219,7 @@ fn retryable_http_status(status: u16) -> bool {
 }
 
 fn retryable_reqwest_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request() || err.is_body() || err.is_decode()
+    err.is_timeout() || err.is_connect() || err.is_body() || err.is_decode()
 }
 
 struct HttpJob {
@@ -243,32 +228,51 @@ struct HttpJob {
     layer: usize,
 }
 
+enum FetchOutcome {
+    Missing,
+    Data { bytes: Vec<u8>, url: String },
+}
+
 async fn fetch_tile_http(
     client: &reqwest::Client,
+    sem: &Arc<Semaphore>,
     shared: &Arc<Shared>,
     tx: u32,
     ty: u32,
     layer: usize,
-) -> Result<Option<(Vec<u8>, String)>, String> {
+) -> Result<FetchOutcome, String> {
     let tpl = &shared.cfg.templates[layer];
+    let url = tpl.expand(shared.cfg.zoom, tx, ty);
     let mut attempt: u32 = 0;
 
     loop {
         if shared.is_fatal() {
             return Err("aborted".to_string());
         }
-        let url = expand_url_tl(tpl, shared.cfg.zoom, tx, ty);
-        let resp_res = client.get(&url).send().await;
 
-        let transient_err: String = match resp_res {
+        // Acquire download concurrency permit only for the active transfer, never across backoff sleep
+        let permit = sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| "aborted".to_string())?;
+
+        if shared.is_fatal() {
+            return Err("aborted".to_string());
+        }
+
+        let transient_err: String = match client.get(&url).send().await {
             Ok(mut resp) => {
                 let status = resp.status().as_u16();
                 if status == 404 {
-                    shared.report_progress(&url, " (missing)");
-                    return Ok(None);
+                    drop(permit);
+                    shared.report_progress(|| url.clone(), " (missing)");
+                    return Ok(FetchOutcome::Missing);
                 }
                 if retryable_http_status(status) {
                     format!("HTTP {status}")
+                } else if !(200..=299).contains(&status) {
+                    return Err(format!("Can't retrieve {url}: HTTP {status}"));
                 } else {
                     let mut body = Vec::new();
                     if let Some(cl) = resp.content_length() {
@@ -282,7 +286,9 @@ async fn fetch_tile_http(
                         match resp.chunk().await {
                             Ok(Some(chunk)) => {
                                 if body.len() + chunk.len() > MAX_TILE_BYTES {
-                                    return Err(format!("Can't retrieve {url}: tile exceeds 64 MiB limit"));
+                                    return Err(format!(
+                                        "Can't retrieve {url}: tile exceeds 64 MiB limit"
+                                    ));
                                 }
                                 body.extend_from_slice(&chunk);
                             }
@@ -300,12 +306,9 @@ async fn fetch_tile_http(
                             return Err(format!("Can't retrieve {url}: {e}"));
                         }
                     } else {
-                        shared.report_progress(&url, "");
-                        let ok_to_cache = (200..=299).contains(&status);
-                        return Ok(Some((
-                            body,
-                            if ok_to_cache { url } else { format!("\0{url}") },
-                        )));
+                        drop(permit);
+                        shared.report_progress(|| url.clone(), "");
+                        return Ok(FetchOutcome::Data { bytes: body, url });
                     }
                 }
             }
@@ -317,6 +320,9 @@ async fn fetch_tile_http(
                 }
             }
         };
+
+        // Release permit before sleeping so other tiles continue downloading
+        drop(permit);
 
         if attempt >= shared.cfg.retries {
             return Err(format!("Can't retrieve {url}: {transient_err}"));
@@ -341,55 +347,41 @@ async fn fetch_tile_http(
     }
 }
 
+fn wait_band_ready(shared: &Shared, bi: usize) -> bool {
+    let band = &shared.bands[bi % shared.window_size];
+    let mut guard = shared.band_mu.lock().unwrap();
+    while (band.index.load(Ordering::Acquire) != bi as i32
+        || band.remaining.load(Ordering::Acquire) > 0)
+        && !shared.is_fatal()
+    {
+        guard = shared.band_ready_cv.wait(guard).unwrap();
+    }
+    !shared.is_fatal()
+}
+
 fn writer_loop(shared: Arc<Shared>, pool: Arc<rayon::ThreadPool>) {
     let mut png_writer: Option<PngWriter> = None;
     let mut tiff_writer: Option<GeoTiffWriter> = None;
     let mut cur_spp: usize = 0;
 
     for bi in 0..shared.nbands {
-        let band = &shared.bands[bi % shared.window_size];
-
-        {
-            let mut guard = shared.band_mu.lock().unwrap();
-            while (band.index.load(Ordering::Acquire) != bi as i32
-                || band.remaining.load(Ordering::Acquire) > 0)
-                && !shared.is_fatal()
-            {
-                guard = shared.band_ready_cv.wait(guard).unwrap();
-            }
-        }
-
-        if shared.is_fatal() {
+        if !wait_band_ready(&shared, bi) {
             break;
         }
-
-        let has_alpha = band.check_has_alpha(shared.cfg.width);
 
         if bi == 0 {
             cur_spp = match shared.cfg.channel_mode {
                 ChannelMode::Rgb => 3,
                 ChannelMode::Rgba => 4,
                 ChannelMode::Auto => {
-                    if has_alpha {
-                        4
-                    } else if shared.cfg.outfile.is_none() && shared.nbands > shared.window_size {
-                        4
-                    } else if shared.cfg.outfile.is_none() && shared.nbands > 1 {
-                        let mut any_alpha = false;
+                    if shared.nbands <= shared.window_size {
+                        // Entire image fits in the live band window: determine exact global opacity
+                        let mut any_alpha = unsafe { shared.bands[0].check_has_alpha() };
                         for j in 1..shared.nbands {
-                            let bj = &shared.bands[j % shared.window_size];
-                            let mut guard = shared.band_mu.lock().unwrap();
-                            while (bj.index.load(Ordering::Acquire) != j as i32
-                                || bj.remaining.load(Ordering::Acquire) > 0)
-                                && !shared.is_fatal()
-                            {
-                                guard = shared.band_ready_cv.wait(guard).unwrap();
-                            }
-                            drop(guard);
-                            if shared.is_fatal() {
+                            if !wait_band_ready(&shared, j) {
                                 break;
                             }
-                            if bj.check_has_alpha(shared.cfg.width) {
+                            if unsafe { shared.bands[j].check_has_alpha() } {
                                 any_alpha = true;
                             }
                         }
@@ -398,7 +390,8 @@ fn writer_loop(shared: Arc<Shared>, pool: Arc<rayon::ThreadPool>) {
                         }
                         if any_alpha { 4 } else { 3 }
                     } else {
-                        3
+                        // Multi-window streaming export: stream RGBA without rewriting files
+                        4
                     }
                 }
             };
@@ -433,24 +426,11 @@ fn writer_loop(shared: Arc<Shared>, pool: Arc<rayon::ThreadPool>) {
                 shared.set_error(e);
                 break;
             }
-        } else if has_alpha
-            && cur_spp == 3
-            && shared.cfg.channel_mode == ChannelMode::Auto
-            && shared.cfg.outfile.is_some()
-        {
-            cur_spp = 4;
-            let upg_res = match shared.cfg.outfmt {
-                OutFormat::Png => png_writer.as_mut().unwrap().upgrade_to_rgba(&pool),
-                OutFormat::GeoTiff => tiff_writer.as_mut().unwrap().upgrade_to_rgba(&pool),
-            };
-            if let Err(e) = upg_res {
-                shared.set_error(e);
-                break;
-            }
         }
 
+        let band = &shared.bands[bi % shared.window_size];
         let band_rows = band.rows.load(Ordering::Relaxed) as usize;
-        let band_slice = unsafe { band.as_slice(shared.cfg.width) };
+        let band_slice = unsafe { band.as_slice() };
         let write_res = match shared.cfg.outfmt {
             OutFormat::Png => png_writer.as_mut().unwrap().write_band(&pool, band_slice, band_rows),
             OutFormat::GeoTiff => {
@@ -465,14 +445,20 @@ fn writer_loop(shared: Arc<Shared>, pool: Arc<rayon::ThreadPool>) {
             break;
         }
 
-        // Advance band window and recycle slot
+        // Zero and prepare the recycled band slot outside band_mu (writer owns it exclusively
+        // until window_tail_band advances)
+        let next_bi = bi + shared.window_size;
+        if next_bi < shared.nbands {
+            let expected = shared.expected_tiles[next_bi];
+            unsafe {
+                band.prepare(next_bi, shared.cfg.height, expected);
+            }
+        }
+
         let new_state = {
             let mut guard = shared.band_mu.lock().unwrap();
             guard.0 = bi + 1;
-            let next_bi = bi + shared.window_size;
             if next_bi < shared.nbands {
-                let expected = shared.band_expected_tiles(next_bi);
-                band.prepare(next_bi, shared.cfg.height, shared.cfg.width, expected);
                 guard.1 = next_bi + 1;
             }
             *guard
@@ -495,13 +481,35 @@ fn writer_loop(shared: Arc<Shared>, pool: Arc<rayon::ThreadPool>) {
 
 pub fn run(cfg: Config) -> Result<usize, String> {
     let nbands = cfg.height.div_ceil(BAND_HEIGHT);
-    let min_window = cfg.tilesize.div_ceil(BAND_HEIGHT) + 2;
-    let mut target_window = min_window.max(4);
-    if (cfg.ntx as usize) < cfg.parallel + cfg.threads {
-        let extra = (cfg.parallel + cfg.threads).div_ceil(cfg.ntx as usize) + 1;
-        target_window = target_window.max(extra).min(16);
+
+    // Compute exact expected tile count per band and maximum band span in a single pass
+    let mut expected_tiles = vec![0i32; nbands];
+    let mut max_span: usize = 1;
+    let nurls = cfg.templates.len() as i32;
+    for row in 0..cfg.nty {
+        let yoff = (row as isize) * (cfg.tilesize as isize) - cfg.ya;
+        let y0 = yoff.max(0) as usize;
+        let y1 = (yoff + cfg.tilesize as isize).min(cfg.height as isize);
+        if y1 <= y0 as isize {
+            continue;
+        }
+        let b0 = y0 / BAND_HEIGHT;
+        let b1 = ((y1 as usize) - 1) / BAND_HEIGHT;
+        max_span = max_span.max(b1 - b0 + 1);
+        for item in expected_tiles.iter_mut().take(b1 + 1).skip(b0) {
+            *item += (cfg.ntx as i32) * nurls;
+        }
     }
-    let window_size = target_window.min(nbands);
+
+    // Window must always fit the widest tile row span (+1 for lookahead), never capped below min_window
+    let min_window = max_span + 1;
+    let lookahead = if (cfg.ntx as usize) < cfg.parallel + cfg.threads {
+        ((cfg.parallel + cfg.threads).div_ceil(cfg.ntx as usize) + 1).min(16)
+    } else {
+        4
+    };
+    let window_size = min_window.max(lookahead).min(nbands);
+    let track_opacity = cfg.channel_mode == ChannelMode::Auto && nbands <= window_size;
 
     let total_tiles = (cfg.ntx as i64) * (cfg.nty as i64) * (cfg.templates.len() as i64);
     let bands: Vec<Band> = (0..window_size).map(|_| Band::new(cfg.width)).collect();
@@ -512,23 +520,26 @@ pub fn run(cfg: Config) -> Result<usize, String> {
         cfg,
         nbands,
         window_size,
+        track_opacity,
+        expected_tiles,
         bands,
         band_mu: Mutex::new((0, window_size)),
         band_ready_cv: Condvar::new(),
         window_tx,
         done_tiles: AtomicI64::new(0),
         total_tiles,
-        log_mu: Mutex::new(Instant::now() - Duration::from_secs(1)),
+        start_time: Instant::now(),
+        last_log_ms: AtomicU64::new(0),
+        log_mu: Mutex::new(()),
         fatal: AtomicBool::new(false),
         fatal_msg: Mutex::new(None),
-        pending_decode: AtomicUsize::new(0),
-        decode_avail: Notify::new(),
         final_spp: AtomicUsize::new(0),
     });
 
     for i in 0..window_size {
-        let expected = shared.band_expected_tiles(i);
-        shared.bands[i].prepare(i, shared.cfg.height, shared.cfg.width, expected);
+        unsafe {
+            shared.bands[i].prepare(i, shared.cfg.height, shared.expected_tiles[i]);
+        }
     }
 
     let pool = Arc::new(
@@ -538,12 +549,10 @@ pub fn run(cfg: Config) -> Result<usize, String> {
             .map_err(|e| format!("Failed to create worker pool: {e}"))?,
     );
 
-    // Spawn dedicated writer thread
     let writer_shared = Arc::clone(&shared);
     let writer_pool = Arc::clone(&pool);
     let writer_handle = std::thread::spawn(move || writer_loop(writer_shared, writer_pool));
 
-    // Build reqwest client
     let mut client_builder = reqwest::Client::builder()
         .user_agent("tile-stitch/2.0.0")
         .connect_timeout(Duration::from_secs(15))
@@ -565,9 +574,8 @@ pub fn run(cfg: Config) -> Result<usize, String> {
         .build()
         .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
 
-    // Run async coordinator on tokio runtime
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2.min(shared.cfg.threads).max(1))
+    // Single-threaded Tokio runtime on the calling thread is plenty for HTTP I/O
+    let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| format!("Failed to start async runtime: {e}"))?;
@@ -577,121 +585,104 @@ pub fn run(cfg: Config) -> Result<usize, String> {
     rt.block_on(async move {
         let (http_tx, mut http_rx) = mpsc::unbounded_channel::<HttpJob>();
         let (done_tx, mut done_rx) = watch::channel(false);
-        let sem = Arc::new(Semaphore::new(shared_rt.cfg.parallel));
-        let max_pending_decode = shared_rt.cfg.parallel * 2 + shared_rt.cfg.threads * 4;
+        let http_sem = Arc::new(Semaphore::new(shared_rt.cfg.parallel));
+        let decode_sem = Arc::new(Semaphore::new(
+            shared_rt.cfg.parallel * 2 + shared_rt.cfg.threads * 4,
+        ));
 
-        // Spawn HTTP dispatcher task
         let http_shared = Arc::clone(&shared_rt);
         let http_pool = Arc::clone(&pool_rt);
         let http_tx_loop = http_tx.clone();
+        let decode_sem_http = Arc::clone(&decode_sem);
+
         let http_handle = tokio::spawn(async move {
-            let mut handles = Vec::new();
+            let mut join_set: JoinSet<()> = JoinSet::new();
             loop {
-                let job = tokio::select! {
+                tokio::select! {
                     biased;
-                    _ = done_rx.changed() => break,
-                    j = http_rx.recv() => match j {
-                        Some(j) => j,
-                        None => break,
-                    }
-                };
-                if http_shared.is_fatal() {
-                    break;
-                }
-                while http_shared.pending_decode.load(Ordering::Relaxed) >= max_pending_decode
-                    && !http_shared.is_fatal()
-                {
-                    let fut = http_shared.decode_avail.notified();
-                    tokio::pin!(fut);
-                    fut.as_mut().enable();
-                    if http_shared.pending_decode.load(Ordering::Relaxed) < max_pending_decode
-                        || http_shared.is_fatal()
-                    {
+                    _ = done_rx.changed() => {
+                        if http_shared.is_fatal() {
+                            join_set.abort_all();
+                        }
                         break;
                     }
-                    fut.await;
-                }
-                if http_shared.is_fatal() {
-                    break;
-                }
-
-                let permit = match sem.clone().acquire_owned().await {
-                    Ok(p) => p,
-                    Err(_) => break,
-                };
-                let c = client.clone();
-                let s = Arc::clone(&http_shared);
-                let p = Arc::clone(&http_pool);
-                let next_tx = http_tx_loop.clone();
-                handles.push(tokio::spawn(async move {
-                    let _permit = permit;
-                    match fetch_tile_http(&c, &s, job.tx, job.ty, job.layer).await {
-                        Ok(None) => {
-                            // HTTP 404 missing tile
-                            s.mark_tile_complete(job.ty, job.layer == 0);
-                            dispatch_next_layer(s, p, next_tx, job.tx, job.ty, job.layer + 1);
-                        }
-                        Ok(Some((bytes, url_tag))) => {
-                            let (can_cache, url) = if let Some(stripped) = url_tag.strip_prefix('\0') {
-                                (false, stripped.to_string())
-                            } else {
-                                (true, url_tag)
-                            };
-                            let cache_path = if can_cache {
-                                s.cfg.cache_dir.as_ref().map(|d| {
-                                    cache_path_for(
-                                        d,
-                                        &s.cfg.templates[job.layer],
-                                        s.cfg.zoom,
-                                        job.tx,
-                                        job.ty,
-                                    )
-                                })
-                            } else {
-                                None
-                            };
-                            s.pending_decode.fetch_add(1, Ordering::Relaxed);
-                            let s2 = Arc::clone(&s);
-                            let p2 = Arc::clone(&p);
-                            p.spawn(move || {
-                                let wid = rayon::current_thread_index().unwrap_or(0);
-                                decode_and_composite(
-                                    &s2,
-                                    &bytes,
-                                    job.tx,
-                                    job.ty,
-                                    job.layer,
-                                    &url,
-                                    cache_path.as_ref(),
-                                    wid,
-                                );
-                                if s2.pending_decode.fetch_sub(1, Ordering::Relaxed)
-                                    <= max_pending_decode
-                                {
-                                    s2.decode_avail.notify_one();
-                                }
-                                dispatch_next_layer(s2, p2, next_tx, job.tx, job.ty, job.layer + 1);
-                            });
-                        }
-                        Err(e) => {
-                            if !s.is_fatal() {
-                                s.set_error(e);
-                            }
+                    Some(_) = join_set.join_next(), if !join_set.is_empty() => {
+                        if http_shared.is_fatal() {
+                            join_set.abort_all();
+                            break;
                         }
                     }
-                }));
+                    maybe_job = http_rx.recv() => {
+                        let Some(job) = maybe_job else { break; };
+                        if http_shared.is_fatal() {
+                            join_set.abort_all();
+                            break;
+                        }
+                        let c = client.clone();
+                        let hsem = Arc::clone(&http_sem);
+                        let dsem = Arc::clone(&decode_sem_http);
+                        let s = Arc::clone(&http_shared);
+                        let p = Arc::clone(&http_pool);
+                        let next_tx = http_tx_loop.clone();
+
+                        join_set.spawn(async move {
+                            match fetch_tile_http(&c, &hsem, &s, job.tx, job.ty, job.layer).await {
+                                Ok(FetchOutcome::Missing) => {
+                                    s.mark_tile_complete(job.ty, job.layer == 0);
+                                    dispatch_next_layer(s, p, next_tx, dsem, job.tx, job.ty, job.layer + 1);
+                                }
+                                Ok(FetchOutcome::Data { bytes, url }) => {
+                                    let Ok(decode_permit) = dsem.clone().acquire_owned().await else {
+                                        return;
+                                    };
+                                    let cache_path = s.cfg.cache_dir.as_ref().map(|d| {
+                                        cache_path_for(
+                                            d,
+                                            &s.cfg.templates[job.layer],
+                                            s.cfg.zoom,
+                                            job.tx,
+                                            job.ty,
+                                        )
+                                    });
+                                    let s2 = Arc::clone(&s);
+                                    let p2 = Arc::clone(&p);
+                                    p.spawn(move || {
+                                        let wid = rayon::current_thread_index().unwrap_or(0);
+                                        decode_and_composite(
+                                            &s2,
+                                            &bytes,
+                                            job.tx,
+                                            job.ty,
+                                            job.layer,
+                                            &url,
+                                            cache_path.as_ref(),
+                                            wid,
+                                        );
+                                        drop(decode_permit);
+                                        dispatch_next_layer(s2, p2, next_tx, dsem, job.tx, job.ty, job.layer + 1);
+                                    });
+                                }
+                                Err(e) => {
+                                    if !s.is_fatal() {
+                                        s.set_error(e);
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
             }
-            for h in handles {
-                let _ = h.await;
+            if http_shared.is_fatal() {
+                join_set.abort_all();
             }
+            while join_set.join_next().await.is_some() {}
         });
 
         // Feed Layer 0 tiles row-by-row as the sliding band window advances
         for row in 0..shared_rt.cfg.nty {
             let ty = shared_rt.cfg.ty1 + row;
-            let b1 = match shared_rt.tile_band_range(ty) {
-                Some((_, b1)) => b1,
-                None => continue,
+            let Some((_, b1)) = shared_rt.tile_band_range(ty) else {
+                continue;
             };
 
             let _ = window_rx
@@ -705,32 +696,15 @@ pub fn run(cfg: Config) -> Result<usize, String> {
                 if shared_rt.is_fatal() {
                     break;
                 }
-                while shared_rt.pending_decode.load(Ordering::Relaxed) >= max_pending_decode
-                    && !shared_rt.is_fatal()
-                {
-                    let fut = shared_rt.decode_avail.notified();
-                    tokio::pin!(fut);
-                    fut.as_mut().enable();
-                    if shared_rt.pending_decode.load(Ordering::Relaxed) < max_pending_decode
-                        || shared_rt.is_fatal()
-                    {
-                        break;
-                    }
-                    fut.await;
-                }
-                if shared_rt.is_fatal() {
-                    break;
-                }
-
                 let tx = shared_rt.cfg.tx1 + col;
                 if shared_rt.cfg.cache_dir.is_some() {
-                    // Check cache on rayon pool in parallel (and keep chaining cached layers right on rayon!)
-                    shared_rt.pending_decode.fetch_add(1, Ordering::Relaxed);
+                    let Ok(permit) = decode_sem.clone().acquire_owned().await else {
+                        break;
+                    };
                     let s = Arc::clone(&shared_rt);
-                    let p = Arc::clone(&pool_rt);
                     let htx = http_tx.clone();
                     pool_rt.spawn(move || {
-                        run_cached_chain(s, p, htx, tx, ty, 0, max_pending_decode);
+                        run_cached_chain(s, htx, tx, ty, 0, permit);
                     });
                 } else {
                     let _ = http_tx.send(HttpJob { tx, ty, layer: 0 });
@@ -738,7 +712,6 @@ pub fn run(cfg: Config) -> Result<usize, String> {
             }
         }
 
-        // Wait until all bands are written (or fatal error), then signal HTTP task to exit
         let _ = window_rx
             .wait_for(|&(nw, _)| shared_rt.is_fatal() || nw >= shared_rt.nbands)
             .await;
@@ -767,6 +740,7 @@ fn dispatch_next_layer(
     shared: Arc<Shared>,
     pool: Arc<rayon::ThreadPool>,
     http_tx: mpsc::UnboundedSender<HttpJob>,
+    decode_sem: Arc<Semaphore>,
     tx: u32,
     ty: u32,
     next_layer: usize,
@@ -775,12 +749,29 @@ fn dispatch_next_layer(
         return;
     }
     if shared.cfg.cache_dir.is_some() {
-        let max_pending_decode = shared.cfg.parallel * 2 + shared.cfg.threads * 4;
-        shared.pending_decode.fetch_add(1, Ordering::Relaxed);
-        let p2 = Arc::clone(&pool);
-        pool.spawn(move || {
-            run_cached_chain(shared, p2, http_tx, tx, ty, next_layer, max_pending_decode);
-        });
+        if let Ok(permit) = decode_sem.clone().try_acquire_owned() {
+            pool.spawn(move || {
+                run_cached_chain(shared, http_tx, tx, ty, next_layer, permit);
+            });
+            return;
+        }
+        // Fallback if semaphore momentarily full: run inline on current rayon thread
+        let wid = rayon::current_thread_index().unwrap_or(0);
+        let cache_dir = shared.cfg.cache_dir.as_ref().unwrap();
+        let tpl = &shared.cfg.templates[next_layer];
+        let cp = cache_path_for(cache_dir, tpl, shared.cfg.zoom, tx, ty);
+        if let Some(bytes) = cache_load(&cp) {
+            let url = tpl.expand(shared.cfg.zoom, tx, ty);
+            shared.report_progress(|| url.clone(), " (cached)");
+            decode_and_composite(&shared, &bytes, tx, ty, next_layer, &url, None, wid);
+            dispatch_next_layer(shared, pool, http_tx, decode_sem, tx, ty, next_layer + 1);
+        } else {
+            let _ = http_tx.send(HttpJob {
+                tx,
+                ty,
+                layer: next_layer,
+            });
+        }
     } else {
         let _ = http_tx.send(HttpJob {
             tx,
@@ -790,16 +781,13 @@ fn dispatch_next_layer(
     }
 }
 
-/// Fast path for cached tiles: checks cache and decodes/composites consecutive cached layers
-/// right on the same rayon worker thread without bouncing through tokio.
 fn run_cached_chain(
     shared: Arc<Shared>,
-    _pool: Arc<rayon::ThreadPool>,
     http_tx: mpsc::UnboundedSender<HttpJob>,
     tx: u32,
     ty: u32,
     start_layer: usize,
-    max_pending_decode: usize,
+    _permit: OwnedSemaphorePermit,
 ) {
     let wid = rayon::current_thread_index().unwrap_or(0);
     let cache_dir = shared.cfg.cache_dir.as_ref().unwrap();
@@ -812,17 +800,12 @@ fn run_cached_chain(
         let tpl = &shared.cfg.templates[layer];
         let cp = cache_path_for(cache_dir, tpl, shared.cfg.zoom, tx, ty);
         if let Some(bytes) = cache_load(&cp) {
-            let url = expand_url_tl(tpl, shared.cfg.zoom, tx, ty);
-            shared.report_progress(&url, " (cached)");
-            decode_and_composite(&shared, &bytes, tx, ty, layer, &url, None, wid);
+            shared.report_progress(|| tpl.expand(shared.cfg.zoom, tx, ty), " (cached)");
+            let url_for_err = tpl.expand(shared.cfg.zoom, tx, ty);
+            decode_and_composite(&shared, &bytes, tx, ty, layer, &url_for_err, None, wid);
         } else {
-            // Cache miss -> hand off to tokio HTTP fetcher
             let _ = http_tx.send(HttpJob { tx, ty, layer });
             break;
         }
-    }
-
-    if shared.pending_decode.fetch_sub(1, Ordering::Relaxed) <= max_pending_decode {
-        shared.decode_avail.notify_one();
     }
 }

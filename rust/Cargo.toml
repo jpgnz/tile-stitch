@@ -3,15 +3,11 @@ name = "stitch"
 version = "2.0.0"
 edition = "2024"
 
-[[bin]]
-name = "stitch"
-path = "src/main.rs"
-
 [dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "socks"] }
 zune-jpeg = "0.5.15"
-png = { version = "0.18", features = ["zlib-rs"] }
+png = "0.18"
 flate2 = { version = "1.1", default-features = false, features = ["zlib-rs"] }
 simd-adler32 = "0.3"
 crc32fast = "1.5"
@@ -19,6 +15,6 @@ zstd = "0.14"
 rayon = "1.12"
 
 [profile.release]
-opt-level = 3
 lto = "fat"
 codegen-units = 1
+panic = "abort"

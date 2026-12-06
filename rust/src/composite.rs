@@ -1,20 +1,17 @@
-use std::sync::OnceLock;
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 pub const BAND_HEIGHT: usize = 256;
 
-static ALPHA_RECIP: OnceLock<[u32; 256]> = OnceLock::new();
-
-#[inline]
-pub fn alpha_recip_table() -> &'static [u32; 256] {
-    ALPHA_RECIP.get_or_init(|| {
-        let mut tbl = [0u32; 256];
-        for a in 1..=255u32 {
-            tbl[a as usize] = ((1u32 << 24) + a - 1) / a;
-        }
-        tbl
-    })
-}
+const ALPHA_RECIP: [u32; 256] = {
+    let mut tbl = [0u32; 256];
+    let mut a = 1u32;
+    while a <= 255 {
+        tbl[a as usize] = ((1u32 << 24) + a - 1) / a;
+        a += 1;
+    }
+    tbl
+};
 
 #[inline(always)]
 pub fn div255(x: u32) -> u32 {
@@ -22,11 +19,12 @@ pub fn div255(x: u32) -> u32 {
     (x + (x >> 8)) >> 8
 }
 
-/// A single output band covering `rows` (<= BAND_HEIGHT) rows of RGBA pixels.
-/// Safety: Disjoint horizontal/vertical tile regions within a layer are written
-/// concurrently by workers, and layers for the same (tx, ty) are strictly serialized.
+/// Output band covering up to `BAND_HEIGHT` rows of RGBA pixels.
+/// Uses `Box<[UnsafeCell<u8>]>` so workers obtain element pointers without
+/// creating aliasing `&mut` references to a container header.
 pub struct Band {
-    buf: std::cell::UnsafeCell<Vec<u8>>,
+    buf: Box<[UnsafeCell<u8>]>,
+    width: usize,
     pub index: AtomicI32,
     pub y_start: AtomicI32,
     pub rows: AtomicI32,
@@ -35,13 +33,18 @@ pub struct Band {
     pub multi_layer_touched: AtomicBool,
 }
 
+// Safety: Disjoint pixel ranges are written concurrently only while `remaining > 0`,
+// and full-band reads/resets occur exclusively when no workers access this band.
 unsafe impl Sync for Band {}
-unsafe impl Send for Band {}
 
 impl Band {
     pub fn new(width: usize) -> Self {
+        let len = width * BAND_HEIGHT * 4;
+        let mut v = Vec::with_capacity(len);
+        v.resize_with(len, || UnsafeCell::new(0u8));
         Self {
-            buf: std::cell::UnsafeCell::new(vec![0u8; width * BAND_HEIGHT * 4]),
+            buf: v.into_boxed_slice(),
+            width,
             index: AtomicI32::new(-1),
             y_start: AtomicI32::new(0),
             rows: AtomicI32::new(0),
@@ -51,13 +54,14 @@ impl Band {
         }
     }
 
-    pub fn prepare(&self, band_idx: usize, height: usize, width: usize, expected_tiles: i32) {
+    /// Safety: Caller must have exclusive access (no concurrent worker reads/writes).
+    pub unsafe fn prepare(&self, band_idx: usize, height: usize, expected_tiles: i32) {
         let y_start = band_idx * BAND_HEIGHT;
         let rows = (height - y_start).min(BAND_HEIGHT);
-        // Safety: Called exclusively by coordinator/writer when no worker accesses this band.
+        let byte_len = self.width * rows * 4;
+        let ptr = self.buf.as_ptr() as *mut u8;
         unsafe {
-            let v = &mut *self.buf.get();
-            v[..width * rows * 4].fill(0);
+            std::ptr::write_bytes(ptr, 0, byte_len);
         }
         self.index.store(band_idx as i32, Ordering::Relaxed);
         self.y_start.store(y_start as i32, Ordering::Relaxed);
@@ -67,28 +71,27 @@ impl Band {
         self.remaining.store(expected_tiles, Ordering::Release);
     }
 
-    /// Safety: Caller must ensure no overlapping pixel writes occur concurrently.
     #[inline]
-    pub unsafe fn as_mut_ptr(&self) -> *mut u8 {
-        unsafe { (*self.buf.get()).as_mut_ptr() }
+    fn base_ptr(&self) -> *mut u8 {
+        self.buf.as_ptr() as *mut u8
     }
 
-    /// Safety: Caller must ensure all writers to this band have finished (remaining == 0).
+    /// Safety: Caller must ensure all writers to this band have completed (`remaining == 0`).
     #[inline]
-    pub unsafe fn as_slice(&self, width: usize) -> &[u8] {
+    pub unsafe fn as_slice(&self) -> &[u8] {
         let rows = self.rows.load(Ordering::Relaxed) as usize;
-        unsafe {
-            let ptr = (*self.buf.get()).as_ptr();
-            std::slice::from_raw_parts(ptr, width * rows * 4)
-        }
+        let len = self.width * rows * 4;
+        debug_assert!(len <= self.buf.len());
+        unsafe { std::slice::from_raw_parts(self.buf.as_ptr() as *const u8, len) }
     }
 
-    pub fn check_has_alpha(&self, width: usize) -> bool {
+    /// Safety: Caller must ensure all writers to this band have completed (`remaining == 0`).
+    pub unsafe fn check_has_alpha(&self) -> bool {
         if !self.has_alpha.load(Ordering::Relaxed) {
             return false;
         }
         if self.multi_layer_touched.load(Ordering::Relaxed) {
-            let data = unsafe { self.as_slice(width) };
+            let data = unsafe { self.as_slice() };
             for px in data.chunks_exact(4) {
                 if px[3] != 255 {
                     return true;
@@ -101,7 +104,12 @@ impl Band {
 }
 
 /// Composite an RGBA tile into the overlapping band(s) in the sliding window.
-pub fn composite_into_bands(
+///
+/// Safety:
+/// - All overlapping bands `b0..=b1` must currently be live in `bands` with matching indices.
+/// - No other thread may concurrently write to the pixel rectangle `[xoff, xoff+ts) x [yoff, yoff+ts)`.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn composite_into_bands(
     bands: &[Band],
     width: usize,
     height: usize,
@@ -111,6 +119,7 @@ pub fn composite_into_bands(
     yoff: isize,
     layer: usize,
     tile_has_alpha: bool,
+    track_opacity: bool,
 ) {
     let ts = tilesize as isize;
     let w = width as isize;
@@ -133,18 +142,22 @@ pub fn composite_into_bands(
     let dst_x_start = (x0 + xoff) as usize;
     let src_x_start = x0 as usize;
     let window_size = bands.len();
-    let recip = alpha_recip_table();
 
     for bi in b0..=b1 {
         let band = &bands[bi % window_size];
+        debug_assert_eq!(band.index.load(Ordering::Relaxed), bi as i32);
         let by_start = band.y_start.load(Ordering::Relaxed) as usize;
         let by_end = by_start + band.rows.load(Ordering::Relaxed) as usize;
         let seg_y0 = out_y0.max(by_start);
         let seg_y1 = out_y1.min(by_end);
-        let dst_base = unsafe { band.as_mut_ptr() };
+        let dst_base = band.base_ptr();
 
-        if layer == 0 {
+        // Direct row copy for layer 0 OR any opaque overlay layer
+        if layer == 0 || !tile_has_alpha {
             let mut found_alpha = false;
+            if layer > 0 && track_opacity && band.has_alpha.load(Ordering::Relaxed) {
+                band.multi_layer_touched.store(true, Ordering::Relaxed);
+            }
             for oy in seg_y0..seg_y1 {
                 let sy = (oy as isize - yoff) as usize;
                 let s_off = (sy * tilesize + src_x_start) * 4;
@@ -153,7 +166,7 @@ pub fn composite_into_bands(
                 unsafe {
                     std::ptr::copy_nonoverlapping(src_slice.as_ptr(), dst_base.add(d_off), copy_bytes);
                 }
-                if tile_has_alpha && !found_alpha {
+                if layer == 0 && track_opacity && tile_has_alpha && !found_alpha {
                     for px in src_slice.chunks_exact(4) {
                         if px[3] != 255 {
                             found_alpha = true;
@@ -166,7 +179,7 @@ pub fn composite_into_bands(
                 band.has_alpha.store(true, Ordering::Relaxed);
             }
         } else {
-            if band.has_alpha.load(Ordering::Relaxed) {
+            if track_opacity && band.has_alpha.load(Ordering::Relaxed) {
                 band.multi_layer_touched.store(true, Ordering::Relaxed);
             }
             for oy in seg_y0..seg_y1 {
@@ -174,9 +187,8 @@ pub fn composite_into_bands(
                 let s_off = (sy * tilesize + src_x_start) * 4;
                 let src_slice = &tile[s_off..s_off + copy_bytes];
                 let d_off = ((oy - by_start) * width + dst_x_start) * 4;
-                let dst_slice = unsafe {
-                    std::slice::from_raw_parts_mut(dst_base.add(d_off), copy_bytes)
-                };
+                let dst_slice =
+                    unsafe { std::slice::from_raw_parts_mut(dst_base.add(d_off), copy_bytes) };
 
                 for (s, d) in src_slice.chunks_exact(4).zip(dst_slice.chunks_exact_mut(4)) {
                     let an = s[3] as u32;
@@ -189,7 +201,6 @@ pub fn composite_into_bands(
                         continue;
                     }
                     if ae == 255 {
-                        // Fast division-free path for opaque destination
                         let inv = 255 - an;
                         d[0] = div255(s[0] as u32 * an + d[0] as u32 * inv) as u8;
                         d[1] = div255(s[1] as u32 * an + d[1] as u32 * inv) as u8;
@@ -199,7 +210,7 @@ pub fn composite_into_bands(
                     }
                     let we = div255(ae * (255 - an));
                     let ao = an + we;
-                    let r = recip[ao as usize] as u64;
+                    let r = ALPHA_RECIP[ao as usize] as u64;
                     let half = ao >> 1;
                     d[0] = (((s[0] as u32 * an + d[0] as u32 * we + half) as u64 * r) >> 24) as u8;
                     d[1] = (((s[1] as u32 * an + d[1] as u32 * we + half) as u64 * r) >> 24) as u8;

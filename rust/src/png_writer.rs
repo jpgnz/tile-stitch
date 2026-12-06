@@ -1,11 +1,10 @@
-use std::fs::{self, File};
-use std::io::{self, BufWriter, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::cell::RefCell;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 
 use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
-
-use crate::composite::BAND_HEIGHT;
 
 pub struct PngStripChunk {
     pub idat_frame: Vec<u8>,
@@ -13,9 +12,23 @@ pub struct PngStripChunk {
     pub uncomp_len: usize,
 }
 
+struct StripScratch {
+    filtered: Vec<u8>,
+    comp: Option<(u32, Compress)>,
+}
+
+thread_local! {
+    static STRIP_SCRATCH: RefCell<StripScratch> = const {
+        RefCell::new(StripScratch {
+            filtered: Vec::new(),
+            comp: None,
+        })
+    };
+}
+
 enum PngSink {
     File(BufWriter<File>),
-    Stdout(BufWriter<io::Stdout>),
+    Stdout(BufWriter<io::StdoutLock<'static>>),
 }
 
 impl Write for PngSink {
@@ -35,17 +48,14 @@ impl Write for PngSink {
 
 pub struct PngWriter {
     sink: Option<PngSink>,
-    outfile: Option<PathBuf>,
     width: usize,
-    height: usize,
-    pub spp: usize,
+    spp: usize,
     level: u32,
     running_adler: u32,
-    pub rows_written: usize,
 }
 
 #[inline]
-pub fn adler32_combine(adler1: u32, adler2: u32, len2: usize) -> u32 {
+fn adler32_combine(adler1: u32, adler2: u32, len2: usize) -> u32 {
     const BASE: u64 = 65521;
     let rem = (len2 as u64) % BASE;
     let mut sum1 = (adler1 & 0xFFFF) as u64;
@@ -84,11 +94,15 @@ fn write_raw_chunk<W: Write>(w: &mut W, ctype: &[u8; 4], data: &[u8]) -> io::Res
     Ok(())
 }
 
-fn filter_strip(rgba: &[u8], width: usize, nrows: usize, spp: usize, use_sub: bool) -> Vec<u8> {
+fn filter_strip_into(rgba: &[u8], width: usize, nrows: usize, spp: usize, use_sub: bool, out: &mut Vec<u8>) {
     let raw_row = width * spp;
     let filt_row = raw_row + 1;
+    let need = nrows * filt_row;
+    if out.len() < need {
+        out.resize(need, 0);
+    }
+    let out = &mut out[..need];
     let ftype: u8 = if use_sub { 1 } else { 0 };
-    let mut out = vec![0u8; nrows * filt_row];
 
     for r in 0..nrows {
         let src = &rgba[r * width * 4..(r + 1) * width * 4];
@@ -128,77 +142,98 @@ fn filter_strip(rgba: &[u8], width: usize, nrows: usize, spp: usize, use_sub: bo
             }
         }
     }
-
-    out
 }
 
-fn compress_strip(filtered: &[u8], level: u32) -> PngStripChunk {
-    let uncomp_len = filtered.len();
-    let adler = simd_adler32::adler32(&filtered);
+fn encode_strip(rgba: &[u8], width: usize, nrows: usize, spp: usize, level: u32) -> Result<PngStripChunk, String> {
+    STRIP_SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let StripScratch {
+            filtered: filt_buf,
+            comp: comp_slot,
+        } = &mut *sc;
+        let uncomp_len = nrows * (width * spp + 1);
+        filter_strip_into(rgba, width, nrows, spp, level > 0, filt_buf);
+        let filtered = &filt_buf[..uncomp_len];
+        let adler = simd_adler32::adler32(&filtered);
 
-    if level == 0 {
-        let nblocks = uncomp_len.div_ceil(65535).max(1);
-        let payload_len = uncomp_len + nblocks * 5;
-        let mut frame = Vec::with_capacity(payload_len + 12);
-        frame.extend_from_slice(&(payload_len as u32).to_be_bytes());
-        frame.extend_from_slice(b"IDAT");
+        if level == 0 {
+            let nblocks = uncomp_len.div_ceil(65535).max(1);
+            let payload_len = uncomp_len + nblocks * 5;
+            let mut frame = Vec::with_capacity(payload_len + 12);
+            frame.extend_from_slice(&(payload_len as u32).to_be_bytes());
+            frame.extend_from_slice(b"IDAT");
 
-        let mut pos = 0;
-        while pos < uncomp_len {
-            let chunk = (uncomp_len - pos).min(65535);
-            let len16 = chunk as u16;
-            let nlen16 = !len16;
-            frame.push(0x00);
-            frame.extend_from_slice(&len16.to_le_bytes());
-            frame.extend_from_slice(&nlen16.to_le_bytes());
-            frame.extend_from_slice(&filtered[pos..pos + chunk]);
-            pos += chunk;
+            let mut pos = 0;
+            while pos < uncomp_len {
+                let chunk = (uncomp_len - pos).min(65535);
+                let len16 = chunk as u16;
+                let nlen16 = !len16;
+                frame.push(0x00);
+                frame.extend_from_slice(&len16.to_le_bytes());
+                frame.extend_from_slice(&nlen16.to_le_bytes());
+                frame.extend_from_slice(&filtered[pos..pos + chunk]);
+                pos += chunk;
+            }
+            let crc = crc32fast::hash(&frame[4..]);
+            frame.extend_from_slice(&crc.to_be_bytes());
+            return Ok(PngStripChunk {
+                idat_frame: frame,
+                adler,
+                uncomp_len,
+            });
         }
+
+        let comp = match comp_slot.as_mut() {
+            Some((lvl, c)) if *lvl == level => {
+                c.reset();
+                c
+            }
+            _ => {
+                *comp_slot = Some((level, Compress::new(Compression::new(level), false)));
+                &mut comp_slot.as_mut().unwrap().1
+            }
+        };
+
+        let mut cap = (uncomp_len / 2).max(4096) + 1024;
+        let mut frame = Vec::with_capacity(cap + 12);
+        frame.resize(8 + cap, 0);
+        frame[4..8].copy_from_slice(b"IDAT");
+
+        let mut out_pos = 0usize;
+        loop {
+            if out_pos == cap {
+                cap *= 2;
+                frame.resize(8 + cap, 0);
+            }
+            let in_pos = comp.total_in() as usize;
+            let before_out = comp.total_out();
+            let status = comp
+                .compress(
+                    &filtered[in_pos..],
+                    &mut frame[8 + out_pos..8 + cap],
+                    FlushCompress::Sync,
+                )
+                .map_err(|e| format!("PNG deflate error: {e}"))?;
+            out_pos += (comp.total_out() - before_out) as usize;
+            if comp.total_in() as usize == uncomp_len
+                && out_pos < cap
+                && matches!(status, Status::Ok | Status::BufError)
+            {
+                break;
+            }
+        }
+
+        frame.truncate(8 + out_pos);
+        frame[0..4].copy_from_slice(&(out_pos as u32).to_be_bytes());
         let crc = crc32fast::hash(&frame[4..]);
         frame.extend_from_slice(&crc.to_be_bytes());
-        return PngStripChunk {
+
+        Ok(PngStripChunk {
             idat_frame: frame,
             adler,
             uncomp_len,
-        };
-    }
-
-    let mut comp = Compress::new(Compression::new(level), false);
-    let mut cap = uncomp_len + (uncomp_len >> 3) + 1024;
-    let mut frame = vec![0u8; cap + 12];
-    frame[4..8].copy_from_slice(b"IDAT");
-
-    let mut out_pos = 0usize;
-    loop {
-        if out_pos == cap {
-            cap *= 2;
-            frame.resize(cap + 12, 0);
-        }
-        let in_pos = comp.total_in() as usize;
-        let before_out = comp.total_out();
-        let status = comp
-            .compress(
-                &filtered[in_pos..],
-                &mut frame[8 + out_pos..8 + cap],
-                FlushCompress::Sync,
-            )
-            .expect("zlib-rs compress failed");
-        out_pos += (comp.total_out() - before_out) as usize;
-        if comp.total_in() as usize == uncomp_len && out_pos < cap && matches!(status, Status::Ok) {
-            break;
-        }
-    }
-
-    frame.truncate(8 + out_pos);
-    frame[0..4].copy_from_slice(&(out_pos as u32).to_be_bytes());
-    let crc = crc32fast::hash(&frame[4..]);
-    frame.extend_from_slice(&crc.to_be_bytes());
-
-    PngStripChunk {
-        idat_frame: frame,
-        adler,
-        uncomp_len,
-    }
+        })
+    })
 }
 
 impl PngWriter {
@@ -214,7 +249,7 @@ impl PngWriter {
                 let f = File::create(p).map_err(|e| format!("{}: {e}", p.display()))?;
                 PngSink::File(BufWriter::with_capacity(256 * 1024, f))
             }
-            None => PngSink::Stdout(BufWriter::with_capacity(256 * 1024, io::stdout())),
+            None => PngSink::Stdout(BufWriter::with_capacity(256 * 1024, io::stdout().lock())),
         };
 
         sink.write_all(b"\x89PNG\r\n\x1a\n")
@@ -234,19 +269,24 @@ impl PngWriter {
 
         Ok(Self {
             sink: Some(sink),
-            outfile: outfile.map(Path::to_path_buf),
             width,
-            height,
             spp,
             level,
             running_adler: 1,
-            rows_written: 0,
         })
     }
 
-    pub fn write_band(&mut self, pool: &rayon::ThreadPool, band_rgba: &[u8], rows: usize) -> Result<(), String> {
-        let mut nparts = pool.current_num_threads().min(rows).max(1);
-        while nparts > 1 && rows / nparts < 16 {
+    pub fn write_band(
+        &mut self,
+        pool: &rayon::ThreadPool,
+        band_rgba: &[u8],
+        rows: usize,
+    ) -> Result<(), String> {
+        let row_bytes = self.width * self.spp + 1;
+        // Keep strips >= 16 rows and <= 256 MiB so each deflate call stays well below u32 limits
+        let min_parts = (rows * row_bytes).div_ceil(256 * 1024 * 1024).max(1);
+        let mut nparts = pool.current_num_threads().min(rows).max(min_parts);
+        while nparts > min_parts && rows / nparts < 16 {
             nparts -= 1;
         }
 
@@ -263,30 +303,28 @@ impl PngWriter {
         let width = self.width;
         let spp = self.spp;
         let level = self.level;
-        let use_sub = level > 0;
 
-        let chunks: Vec<PngStripChunk> = pool.install(|| {
+        let chunks: Vec<Result<PngStripChunk, String>> = pool.install(|| {
             ranges
                 .into_par_iter()
                 .map(|(y0, cnt)| {
                     let slice = &band_rgba[y0 * width * 4..(y0 + cnt) * width * 4];
-                    let filtered = filter_strip(slice, width, cnt, spp, use_sub);
-                    compress_strip(&filtered, level)
+                    encode_strip(slice, width, cnt, spp, level)
                 })
                 .collect()
         });
 
         let sink = self.sink.as_mut().unwrap();
-        for ch in chunks {
+        for res in chunks {
+            let ch = res?;
             sink.write_all(&ch.idat_frame)
                 .map_err(|e| format!("PNG write error: {e}"))?;
             self.running_adler = adler32_combine(self.running_adler, ch.adler, ch.uncomp_len);
         }
-        self.rows_written += rows;
         Ok(())
     }
 
-    fn finish_inner(&mut self, patch_height: Option<usize>) -> Result<(), String> {
+    pub fn finish(&mut self) -> Result<(), String> {
         let Some(mut sink) = self.sink.take() else {
             return Ok(());
         };
@@ -301,80 +339,6 @@ impl PngWriter {
         write_raw_chunk(&mut sink, b"IDAT", &tail).map_err(|e| format!("PNG write error: {e}"))?;
         write_raw_chunk(&mut sink, b"IEND", &[]).map_err(|e| format!("PNG write error: {e}"))?;
         sink.flush().map_err(|e| format!("PNG flush error: {e}"))?;
-
-        if let (Some(ph), PngSink::File(bw)) = (patch_height, sink) {
-            let mut file = bw.into_inner().map_err(|e| format!("PNG flush error: {e}"))?;
-            let mut ihdr = [0u8; 17];
-            ihdr[0..4].copy_from_slice(b"IHDR");
-            ihdr[4..8].copy_from_slice(&(self.width as u32).to_be_bytes());
-            ihdr[8..12].copy_from_slice(&(ph as u32).to_be_bytes());
-            ihdr[12] = 8;
-            ihdr[13] = if self.spp == 3 { 2 } else { 6 };
-            ihdr[14] = 0;
-            ihdr[15] = 0;
-            ihdr[16] = 0;
-            let crc = crc32fast::hash(&ihdr);
-            let mut patch = [0u8; 13];
-            patch[0..4].copy_from_slice(&(ph as u32).to_be_bytes());
-            patch[4..9].copy_from_slice(&ihdr[12..17]);
-            patch[9..13].copy_from_slice(&crc.to_be_bytes());
-            file.seek(SeekFrom::Start(20))
-                .map_err(|e| format!("PNG seek error: {e}"))?;
-            file.write_all(&patch)
-                .map_err(|e| format!("PNG patch error: {e}"))?;
-            file.flush().map_err(|e| format!("PNG flush error: {e}"))?;
-        }
-        Ok(())
-    }
-
-    pub fn finish(&mut self) -> Result<(), String> {
-        self.finish_inner(None)
-    }
-
-    /// Rare-case lossless upgrade: band 0 was opaque (RGB), later band has transparency -> RGBA
-    pub fn upgrade_to_rgba(&mut self, pool: &rayon::ThreadPool) -> Result<(), String> {
-        let outfile = self
-            .outfile
-            .clone()
-            .ok_or_else(|| "Cannot upgrade non-seekable stdout PNG".to_string())?;
-        let prev_rows = self.rows_written;
-        self.finish_inner(Some(prev_rows))?;
-
-        let tmp = PathBuf::from(format!("{}.{}.rgb.tmp", outfile.display(), std::process::id()));
-        fs::rename(&outfile, &tmp).map_err(|e| format!("rename error: {e}"))?;
-
-        let mut new_writer = Self::start(Some(&outfile), self.width, self.height, 4, self.level)?;
-
-        let read_res = (|| -> Result<(), String> {
-            let f = File::open(&tmp).map_err(|e| format!("open tmp png: {e}"))?;
-            let dec = png::Decoder::new(io::BufReader::new(f));
-            let mut reader = dec.read_info().map_err(|e| format!("read tmp png: {e}"))?;
-            let mut band_rgba = vec![0u8; self.width * BAND_HEIGHT * 4];
-            let mut y = 0;
-            while y < prev_rows {
-                let cnt = (prev_rows - y).min(BAND_HEIGHT);
-                for r in 0..cnt {
-                    let row = reader
-                        .next_row()
-                        .map_err(|e| format!("read tmp png row: {e}"))?
-                        .ok_or_else(|| "unexpected EOF in tmp png".to_string())?;
-                    let dst = &mut band_rgba[r * self.width * 4..(r + 1) * self.width * 4];
-                    for (s, d) in row.data().chunks_exact(3).zip(dst.chunks_exact_mut(4)) {
-                        d[0] = s[0];
-                        d[1] = s[1];
-                        d[2] = s[2];
-                        d[3] = 255;
-                    }
-                }
-                new_writer.write_band(pool, &band_rgba, cnt)?;
-                y += cnt;
-            }
-            Ok(())
-        })();
-
-        let _ = fs::remove_file(&tmp);
-        read_res?;
-        *self = new_writer;
         Ok(())
     }
 }
