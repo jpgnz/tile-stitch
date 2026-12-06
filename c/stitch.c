@@ -166,7 +166,9 @@ static void latlon2tile(double lat, double lon, int zoom, uint64_t *x, uint64_t 
 static void tile2latlon(uint64_t x, uint64_t y, int zoom, double *lat, double *lon) {
 	double n = ldexp(1.0, zoom);
 	*lon = 360.0 * x / n - 180.0;
-	double lat_rad = atan(sinh(M_PI * (1.0 - 2.0 * y / n)));
+	double m = M_PI * (1.0 - 2.0 * y / n);
+	// Avoid libm sinh@GLIBC_2.44 for compatibility with older glibc (e.g. Ubuntu)
+	double lat_rad = atan(0.5 * (exp(m) - exp(-m)));
 	*lat = lat_rad * 180.0 / M_PI;
 }
 

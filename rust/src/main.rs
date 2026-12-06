@@ -81,9 +81,9 @@ fn latlon2tile(lat: f64, lon: f64, zoom: i32) -> (u64, u64) {
 fn tile2latlon(x: u64, y: u64, zoom: i32) -> (f64, f64) {
     let n = (2.0f64).powi(zoom);
     let lon = 360.0 * (x as f64) / n - 180.0;
-    let lat_rad = (std::f64::consts::PI * (1.0 - 2.0 * (y as f64) / n))
-        .sinh()
-        .atan();
+    let m = std::f64::consts::PI * (1.0 - 2.0 * (y as f64) / n);
+    // Avoid libm sinh@GLIBC_2.44 for compatibility with older glibc (e.g. Ubuntu)
+    let lat_rad = (0.5 * (m.exp() - (-m).exp())).atan();
     let lat = lat_rad * 180.0 / std::f64::consts::PI;
     (lat, lon)
 }
